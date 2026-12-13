@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using Content.Shared.Imperial.Medieval.Poise.LightAttack;
-using Content.Shared.MeleeParry.Components;
 using Robust.Client.GameObjects;
 using Robust.Client.Player;
 using Robust.Client.Timing;
@@ -54,15 +53,17 @@ public sealed class AdvancedMeleePresentationSystem : EntitySystem
         => _latest.TryGetValue(message.Weapon, out timeline) && timeline.Presented &&
            timeline.Key == AdvancedMeleePresentationTimeline.KeyFor(message);
 
-    internal static (TimeSpan AttackTime, TimeSpan WindupTime) GetWindupTimes(MsgAdvancedLightAttackCue message,
+    internal static TimeSpan GetWindupTime(MsgAdvancedLightAttackCue message,
         AdvancedMeleePresentationTimeline? timeline, TimeSpan snapshotTime, TimeSpan serverRealTime, TimeSpan? inputTime)
     {
         if (timeline == null || timeline.Message != message)
-            return (snapshotTime, snapshotTime);
+            return snapshotTime;
 
         var attackTime = timeline.AttackTime(snapshotTime, serverRealTime);
-        var windupTime = attackTime < message.CueStarts ? attackTime : timeline.WindupTime(attackTime, inputTime);
-        return (attackTime, windupTime);
+        // The short counterattack cue follows the server clock so local input prediction cannot skip it.
+        return message.ParryCounterattack || attackTime < message.CueStarts
+            ? attackTime
+            : timeline.WindupTime(attackTime, inputTime);
     }
 
     public override void FrameUpdate(float frameTime)
@@ -82,7 +83,7 @@ public sealed class AdvancedMeleePresentationSystem : EntitySystem
             if (!timeline.SwingDue(now, snapshotTime))
                 continue;
 
-            if (GetPlaybackEntities(message, now) is not { } entities)
+            if (GetPlaybackEntities(message) is not { } entities)
                 continue;
 
             var playback = _melee.CreateObserverMeleeSwing(entities.Attacker.Owner, entities.Weapon.Owner,
@@ -98,7 +99,7 @@ public sealed class AdvancedMeleePresentationSystem : EntitySystem
             var message = running.Timeline.Message!;
             var now = running.Timeline.AttackTime(snapshotTime, serverRealTime);
             if (message.PresentationState == AdvancedMeleeVisualState.Cancelled ||
-                GetPlaybackEntities(message, now, running) == null)
+                GetPlaybackEntities(message, running) == null)
             {
                 running.Playback.Dispose();
                 _remove.Add(key);
@@ -127,19 +128,14 @@ public sealed class AdvancedMeleePresentationSystem : EntitySystem
             _latest.Remove(weapon);
     }
 
-    internal bool WasInterruptedByParry(EntityUid user, MsgAdvancedLightAttackCue cue, TimeSpan now)
-        => TryComp<MeleeParryStorageComponent>(user, out var parry) &&
-           AdvancedMeleePresentationTimeline.InterruptedByParry(cue, parry.VisualStarts, parry.VisualEnds, now);
-
     private (Entity<MetaDataComponent> Attacker, Entity<MetaDataComponent> Weapon)? GetPlaybackEntities(
-        MsgAdvancedLightAttackCue message, TimeSpan now, Running? running = null)
+        MsgAdvancedLightAttackCue message, Running? running = null)
     {
         if (GetAttachedEntity(message.Attacker, running?.Attacker) is not { Comp.EntityPaused: false } attacker ||
             attacker.Owner == _players.LocalEntity)
             return null;
 
-        if (GetAttachedEntity(message.Weapon, running?.Weapon) is not { } weapon ||
-            WasInterruptedByParry(attacker.Owner, message, now))
+        if (GetAttachedEntity(message.Weapon, running?.Weapon) is not { } weapon)
             return null;
 
         return (attacker, weapon);

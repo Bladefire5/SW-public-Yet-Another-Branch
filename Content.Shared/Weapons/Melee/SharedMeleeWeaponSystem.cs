@@ -9,6 +9,7 @@ using Content.Shared.Administration.Components;
 using Content.Shared.Administration.Logs;
 using Content.Shared.CombatMode;
 using Content.Shared.Damage;
+using Content.Shared.Damage.Events;
 using Content.Shared.Damage.Systems;
 using Content.Shared.Database;
 using Content.Shared.FixedPoint;
@@ -82,6 +83,7 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
     [Dependency] private readonly ImperialMeleeSystem _imperial = default!; // imperial medieval
     // Imperial medieval start
     [Dependency] private readonly AdvancedAttackSystem _advancedAttack = default!;
+    [Dependency] private readonly MedievalBlockingSystem _medievalBlocking = default!;
     [Dependency] private readonly MeleeLockOnSystem _meleeLockOn = default!;
     // Imperial medieval end
 
@@ -410,7 +412,8 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
 
     // Imperial medieval start - delayed charged attacks enter and complete through separate paths.
     // imperial charge attack start
-    public bool AttemptHeavyAttack(EntityUid user, EntityUid weaponUid, MeleeWeaponComponent weapon, EntityCoordinates coordinates)
+    public bool AttemptHeavyAttack(EntityUid user, EntityUid weaponUid, MeleeWeaponComponent weapon,
+        EntityCoordinates coordinates, StaminaCostPaidEvent stamina = default)
     {
         if (user == weaponUid && HasComp<NpcPlayerCombatComponent>(user))
             return _advancedAttack.TryBeginCharged(user, weaponUid, weapon, GetNetCoordinates(coordinates));
@@ -419,12 +422,12 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
         if (TryComp<AdvancedLightAttackComponent>(weaponUid, out var advanced) &&
             _advancedAttack.TryGetChargedAttack(weaponUid, out _, advanced))
             return _advancedAttack.TryBeginCharged(user, weaponUid, weapon, GetNetCoordinates(coordinates));
-        return PerformHeavyAttack(user, weaponUid, weapon, coordinates, false);
+        return PerformHeavyAttack(user, weaponUid, weapon, coordinates, false, stamina);
     }
 
     // Imperial medieval edit - server hook for a scoped historical charged strike.
     protected virtual bool PerformHeavyAttack(EntityUid user, EntityUid weaponUid, MeleeWeaponComponent weapon,
-        EntityCoordinates coordinates, bool completingAdvanced)
+        EntityCoordinates coordinates, bool completingAdvanced, StaminaCostPaidEvent stamina = default)
     {
         var userXform = Transform(user);
         var targetMap = TransformSystem.ToMapCoordinates(coordinates);
@@ -432,10 +435,11 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
         if (targetMap.MapId != userXform.MapID)
             return false;
 
-        if (!_playerManager.TryGetSessionByEntity(user, out var session))
-            return AttemptAttack(user, weaponUid, weapon, new HeavyAttackEvent(GetNetEntity(weaponUid), GetNetCoordinates(coordinates)), null, completingAdvanced);
-
-        return AttemptAttack(user, weaponUid, weapon, new HeavyAttackEvent(GetNetEntity(weaponUid), GetNetCoordinates(coordinates)), session, completingAdvanced);
+        _playerManager.TryGetSessionByEntity(user, out var session);
+        var attack = new HeavyAttackEvent(GetNetEntity(weaponUid), GetNetCoordinates(coordinates));
+        var releasingCharge = CompOrNull<ChargedAttackComponent>(weaponUid)?.CurrentAttacking == true;
+        return AttemptAttack(user, weaponUid, weapon, attack, session, completingAdvanced, stamina: stamina,
+            releasingCharge: releasingCharge);
     }
     // imperial charge attack end
     // Imperial medieval end
@@ -446,13 +450,19 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
     /// </summary>
     /// <returns>True if attack successful</returns>
     private bool AttemptAttack(EntityUid user, EntityUid weaponUid, MeleeWeaponComponent weapon,
-        AttackEvent attack, ICommonSession? session, bool completingAdvanced = false, MedievalMeleeRaycastContacts? contacts = null)
+        AttackEvent attack, ICommonSession? session, bool completingAdvanced = false, MedievalMeleeRaycastContacts? contacts = null,
+        StaminaCostPaidEvent stamina = default, bool releasingCharge = false)
     {
         var curTime = Timing.CurTime;
 
         // Imperial medieval edit - neither an extra click nor a heavy packet may bypass preparation.
-        if (_advancedAttack.IsAttackLocked(user) ||
-            !completingAdvanced && _advancedAttack.IsPending(weaponUid))
+        if (!completingAdvanced && _advancedAttack.IsPending(weaponUid))
+            return false;
+
+        if (!completingAdvanced && !releasingCharge && _advancedAttack.IsAttackStartLocked(user))
+            return false;
+
+        if (!_medievalBlocking.CanStartMeleeAttack(user))
             return false;
 
         if (weapon.NextAttack > curTime)
@@ -514,6 +524,7 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
         var rate = GetAttackRate(weaponUid, user, weapon);
         if (!float.IsFinite(rate) || rate <= 0f)
             return false;
+        _medievalBlocking.EndBlockForCounterattack(user);
         var fireRate = TimeSpan.FromSeconds(1f / rate);
         var swings = 0;
 
@@ -572,6 +583,10 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
         }
         for (var i = 0; i < swings; i++)
         {
+            weapon.RecoverySequence++;
+            weapon.LastSwingStamina = completingAdvanced && TryComp<AdvancedLightAttackComponent>(weaponUid, out var committed)
+                ? committed.CommittedStamina
+                : stamina;
             string animation;
             var swingArc = weapon.Angle;
 
@@ -1068,9 +1083,11 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
             targets.RemoveRange(MaxTargets, targets.Count - MaxTargets);
 
         using var predictedBlock = _medievalRaycast.BeginPredictedHit(user, contacts);
+        // A feint's health modifier must survive any stamina-hit callback, just as it does on deferred hits.
+        var useChargeOverride = npcHeavy != null || CompOrNull<AdvancedLightAttackComponent>(meleeUid)?.FeintRecommitted == true;
         ResolveHeavyAttackHit(user, ev, meleeUid, component, targets, direction,
             damage, armorPiercingDamage, resistanceBypass, skillEffects, npcHeavy?.PoiseDamage, chargeModifier != 0f,
-            npcHeavy == null ? null : 0f);
+            useChargeOverride ? chargeModifier : null);
         return true;
     }
 

@@ -150,7 +150,7 @@ public sealed partial class MeleeParrySystem
     private (EntityUid Item, MeleeParryStorageComponent Storage, MeleeParryComponent Parry)?
         GetPotentialParry(EntityUid user, MapCoordinates? incoming)
     {
-        if (_blocking.HasStance(user) || !HasComp<MeleeParryAbleComponent>(user) ||
+        if (_blocking.HasStance(user) || _blocking.HasBlockCommitment(user, _timing.CurTime) || !HasComp<MeleeParryAbleComponent>(user) ||
             !TryComp<MeleeParryStorageComponent>(user, out var storage))
             return null;
         if (incoming is { } origin && !CoversNpcParry(user, origin))
@@ -237,7 +237,7 @@ public sealed partial class MeleeParrySystem
         if (latestAttempt && confirmation.Result == MeleeParryResult.Perfect)
             attempt.CooldownClearedAt ??= _timing.CurTime;
 
-        if (latestAttempt && attempt.LingerEnds > storage.VisualEnds)
+        if (latestAttempt && attempt.LingerEnds > storage.VisualEnds && !_blocking.HasBlockCommitment(user, _timing.CurTime))
         {
             storage.VisualEnds = attempt.LingerEnds;
             Dirty(user, storage);
@@ -245,6 +245,7 @@ public sealed partial class MeleeParrySystem
 
         ApplySuccessfulParry(user, attacker, attackingWeapon, attackerMelee, defendingWeapon,
             parry, storage, defenderMelee, impact, confirmation.Result, latestAttempt);
+        _advanced.AccelerateParryCounterattacks(user, attacker);
         RaiseNetworkEvent(new MeleeParryImpactCueEvent(GetNetEntity(user), GetNetEntity(defendingWeapon),
             incomingHeading, attempt.Starts, impact), Filter.Pvs(user, entityManager: EntityManager));
         return confirmation;

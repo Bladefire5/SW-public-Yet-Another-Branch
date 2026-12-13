@@ -53,10 +53,13 @@ public sealed class MeleeLockOnTrackingSystem : EntitySystem
         SubscribeLocalEvent<MeleeLockOnComponent, MeleeLockOnChangedEvent>(OnLockChanged);
         _markerOverlay = new MeleeLockOnMarkerOverlay();
         _overlays.AddOverlay(_markerOverlay);
+        _players.LocalPlayerDetached += OnPlayerDetached;
     }
 
     public override void Shutdown()
     {
+        _players.LocalPlayerDetached -= OnPlayerDetached;
+        Reset();
         _overlays.RemoveOverlay(_markerOverlay);
         base.Shutdown();
     }
@@ -69,14 +72,14 @@ public sealed class MeleeLockOnTrackingSystem : EntitySystem
 
     private void OnEyeOffset(EntityUid user, MeleeLockOnComponent comp, ref GetEyeOffsetEvent args)
     {
-        if (user == _players.LocalEntity && user == _user && _camera.Offset != Vector2.Zero &&
-            Transform(user).MapID == _mapId && _lockOn.CanFollowCamera(user) &&
-            TryComp<EyeComponent>(user, out var eye) && eye.Eye == _eyes.CurrentEye)
-        {
-            var eyeRotation = eye.Eye.Rotation;
-            var inverseEyeRotation = -eyeRotation;
-            args.Offset += inverseEyeRotation.RotateVec(_camera.Offset);
-        }
+        if (user != _players.LocalEntity || user != _user || _camera.Offset == Vector2.Zero)
+            return;
+        if (Transform(user).MapID != _mapId || !_lockOn.CanFollowCamera(user))
+            return;
+        if (!TryComp<EyeComponent>(user, out var eye) || eye.Eye != _eyes.CurrentEye)
+            return;
+
+        args.Offset += (-eye.Eye.Rotation).RotateVec(_camera.Offset);
     }
 
     public bool ShouldDrawMarker(EntityUid user, EntityUid target)
@@ -232,6 +235,12 @@ public sealed class MeleeLockOnTrackingSystem : EntitySystem
         halfExtents = new Vector2(Vector2.Distance(left, right), Vector2.Distance(top, bottom)) / 2f;
         viewport = vp;
         return MeleeLockOnMath.ValidHalfExtents(halfExtents);
+    }
+
+    private void OnPlayerDetached(EntityUid user)
+    {
+        if (_user == user)
+            Reset();
     }
 
     private void Reset()

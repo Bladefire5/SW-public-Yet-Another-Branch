@@ -24,6 +24,7 @@ using Robust.Shared.Timing;
 using Robust.Shared.Utility;
 using Content.Shared.CombatMode;
 using Content.Shared.Imperial.Medieval.Archery;
+using Content.Shared.Imperial.Medieval.Blocking;
 using Content.Shared.Imperial.Medieval.Weapons;
 
 namespace Content.Shared.Imperial.Medieval.ChargedAttack;
@@ -31,6 +32,7 @@ namespace Content.Shared.Imperial.Medieval.ChargedAttack;
 public sealed class ChargedAttackSystem : EntitySystem
 {
     [Dependency] private readonly AdvancedAttackSystem _advanced = default!;
+    [Dependency] private readonly MedievalBlockingSystem _blocking = default!;
     [Dependency] private readonly MeleeLockOnSystem _lockOn = default!;
     [Dependency] private readonly IGameTiming _timing = default!;
     [Dependency] private readonly SharedMeleeWeaponSystem _weaponSystem = default!;
@@ -132,6 +134,13 @@ public sealed class ChargedAttackSystem : EntitySystem
             return;
 
         var modifier = charged.Modifier;
+        if (TryComp<AdvancedLightAttackComponent>(weapon, out var attack) && attack.IsCharged && attack.FeintRecommitted)
+        {
+            // The feint penalty only applies to health damage.
+            var fractions = _advanced.GetChargeFractions(attack, attack.ChargeEnds, attack.MinimumChargeEnd,
+                attack.MaximumChargeEnd, retainFullDamageBonus: true);
+            modifier = _advanced.GetChargeDamageMultiplier(attack, charged, fractions.Damage);
+        }
 
         charged.Modifier = 0f;
         Dirty(weapon, charged);
@@ -204,7 +213,10 @@ public sealed class ChargedAttackSystem : EntitySystem
         if (HasComp<AdvancedLightAttackComponent>(weaponUid))
             return;
         // a charge cannot replace this weapon's pending light attack.
-        if (_advanced.IsPending(weaponUid) || _advanced.IsAttackLocked(user))
+        if (_advanced.IsPending(weaponUid) || _advanced.IsAttackStartLocked(user))
+            return;
+
+        if (!_blocking.CanStartMeleeAttack(user))
             return;
 
         if (!_advanced.TryGetChargedAttack(weaponUid, out var charged))
@@ -214,6 +226,7 @@ public sealed class ChargedAttackSystem : EntitySystem
             (charged.CurrentAttacking || !EntityManager.System<MeleeSwingSystem>().CanCharge(weaponUid, user)))
             return;
 
+        _blocking.EndBlockForCounterattack(user);
         charged.AttackStart = _timing.CurTime;
         charged.LockedPlayerTarget = _lockOn.GetChargedPlayerTarget(user);
         charged.CurrentAttacking = true;
@@ -262,15 +275,18 @@ public sealed class ChargedAttackSystem : EntitySystem
 
     private void ChargedAttack(EntityUid entity, EntityCoordinates coordinates, Entity<MeleeWeaponComponent> weapon, ChargedAttackComponent charged, TimeSpan attackTime, ICommonSession session)
     {
+        if (!charged.CurrentAttacking || !_blocking.CanStartMeleeAttack(entity))
+            return;
+
         var ratio = Math.Min((float)attackTime.TotalSeconds / charged.MaxAttackTime, 1f);
         charged.PoiseChargeRatio = ratio;
         charged.Modifier = charged.StaticModifier * ratio + 1f;
         Dirty(weapon.Owner, charged);
 
-        if (!_staminaSystem.TryTakeStamina(entity, charged.StaminaDamage))
+        if (!_staminaSystem.TryTakeStamina(entity, charged.StaminaDamage, out var stamina))
             return;
 
-        _weaponSystem.AttemptHeavyAttack(entity, weapon.Owner, weapon.Comp, coordinates);
+        _weaponSystem.AttemptHeavyAttack(entity, weapon.Owner, weapon.Comp, coordinates, stamina);
 
         // var direction = _transformSystem.ToMapCoordinates(coordinates).Position
         //       - _transformSystem.GetWorldPosition(entity);

@@ -142,7 +142,8 @@ public sealed class PoiseSystem : EntitySystem
             ? _medievalBlocking.GetBlockAgainst(uid, position)
             : _medievalBlocking.GetBlockAgainst(uid, source);
         var resistedAmount = MathF.Round(amount * GetPoiseDamageCoefficient(uid) *
-            (block?.PoiseAndStaminaCoefficient ?? 1f), MidpointRounding.AwayFromZero);
+            (block?.PoiseAndStaminaCoefficient ?? 1f) * _medievalBlocking.GetOffBalancePoiseMultiplier(uid, source),
+            MidpointRounding.AwayFromZero);
         if (!float.IsFinite(resistedAmount) || resistedAmount <= 0f)
             return;
 
@@ -473,6 +474,7 @@ public sealed class PoiseSystem : EntitySystem
 
     private void ReturnPoise(EntityUid uid, PoiseComponent component)
     {
+        var recoverStamina = component.HasPoiseBreakPenalties;
         component.PoiseBroken = false;
         component.PoiseBreakPenaltiesSuppressed = false;
 
@@ -491,6 +493,9 @@ public sealed class PoiseSystem : EntitySystem
         component.PoiseRecoveryStarts = _timing.CurTime + GetRecoveryTime(uid, component, component.PoiseRecoveryDelay);
 
         component.NextPoiseRecoveryTick = component.PoiseRecoveryStarts;
+
+        if (recoverStamina)
+            _combatStamina.OnPoiseRecovered(uid);
 
         Dirty(uid, component);
     }

@@ -23,8 +23,8 @@ public sealed class CombatStaminaSystem : EntitySystem
     [Dependency] private readonly INetManager _net = default!;
     [Dependency] private readonly ISharedPlayerManager _players = default!;
 
-    private enum ChangeKind : byte { Sprint, Parry, Refund }
-    private readonly record struct ChangeContext(ChangeKind Kind, float Refund = 0f);
+    private enum ChangeKind : byte { Sprint, Parry, Refund, FeintRecommit }
+    private readonly record struct ChangeContext(ChangeKind Kind, float FixedChange = 0f);
     private readonly Dictionary<EntityUid, ChangeContext> _contexts = new();
 
     public override void Initialize()
@@ -95,7 +95,9 @@ public sealed class CombatStaminaSystem : EntitySystem
             combat.LastUpdate = _timing.CurTime;
         }
 
-        combat.Pending = MathF.Min(stamina.StaminaDamage, combat.Pending + added);
+        var before = combat.Pending;
+        combat.Pending = MathF.Min(stamina.StaminaDamage, before + added);
+        args.Refundable = Math.Max(0f, combat.Pending - before);
         Dirty(uid, combat);
     }
 
@@ -132,10 +134,10 @@ public sealed class CombatStaminaSystem : EntitySystem
 
         if (_contexts.TryGetValue(uid, out var context))
         {
-            if (context.Kind == ChangeKind.Refund)
+            if (context.Kind is ChangeKind.Refund or ChangeKind.FeintRecommit)
             {
-                // Refunds are fixed actual units, unaffected by damage/regen multipliers.
-                args.Value = -context.Refund;
+                // Fixed amounts are already in actual units after global scaling.
+                args.Value = context.FixedChange;
                 return;
             }
 
@@ -200,6 +202,42 @@ public sealed class CombatStaminaSystem : EntitySystem
         }
     }
 
+    /// <summary>Spends the full fee in actual stamina units without creating a refundable balance.</summary>
+    internal bool TrySpendFeintRecommit(EntityUid uid, float cost)
+    {
+        if (!Simulates(uid) || !float.IsFinite(cost) || cost < 0f)
+            return false;
+        if (cost == 0f)
+            return true;
+        if (!TryComp<StaminaComponent>(uid, out var stamina))
+            return true;
+        if (stamina.Critical)
+            return false;
+
+        Advance(uid);
+        var combat = CompOrNull<CombatStaminaComponent>(uid);
+        var (poolSpent, normalCost) = CombatStaminaMath.SplitCost(GetPending(uid, combat, stamina), cost, 1f);
+        if (normalCost > CombatStaminaMath.Epsilon)
+        {
+            var previous = PushContext(uid, new ChangeContext(ChangeKind.FeintRecommit, normalCost));
+            try
+            {
+                if (!_stamina.TryTakeStamina(uid, normalCost, out var paid, stamina, ignoreResist: true, log: false) ||
+                    paid.ActualCost <= 0f)
+                    return false;
+            }
+            finally
+            {
+                RestoreContext(uid, previous);
+            }
+        }
+
+        // A rejected normal-stamina charge leaves the pool available for a later attempt.
+        if (combat != null && poolSpent > 0f)
+            SetPending(uid, combat, combat.Pending - poolSpent);
+        return true;
+    }
+
     /// <summary>Only parry penalties consume the pool at 1:1; other incoming hits do not.</summary>
     public void ApplyParryStaminaDamage(EntityUid uid, float damage)
     {
@@ -233,11 +271,45 @@ public sealed class CombatStaminaSystem : EntitySystem
         RestoreStamina(uid, refund);
     }
 
+    internal void OnPoiseRecovered(EntityUid uid)
+    {
+        if (!TryComp<StaminaComponent>(uid, out var stamina) || stamina.CritThreshold is not (> 0f and <= float.MaxValue))
+            return;
+
+        var amount = stamina.StaminaDamage - stamina.CritThreshold * 0.5f;
+        if (RestoreStamina(uid, amount, stamina, restoreWhileCritical: true) > 0f &&
+            TryComp<CombatStaminaComponent>(uid, out var combat) && combat.Pending > stamina.StaminaDamage)
+            SetPending(uid, combat, stamina.StaminaDamage);
+    }
+
     public void Clear(EntityUid uid)
     {
         if (!Simulates(uid) || !TryComp<CombatStaminaComponent>(uid, out var combat))
             return;
         SetPending(uid, combat, 0f);
+    }
+
+    public void LosePendingAfterBlock(EntityUid uid, float requested)
+    {
+        if (!Simulates(uid) || requested <= 0f || !TryComp<CombatStaminaComponent>(uid, out var combat))
+            return;
+
+        Advance(uid);
+        var pending = GetPending(uid, combat);
+        if (pending > 0f)
+            SetPending(uid, combat, pending - Math.Min(pending, requested));
+    }
+
+    public void RestorePendingAfterBlock(EntityUid uid, float requested)
+    {
+        if (!Simulates(uid) || requested <= 0f || !TryComp<CombatStaminaComponent>(uid, out var combat))
+            return;
+
+        Advance(uid);
+        var pending = GetPending(uid, combat);
+        var restored = RestoreStamina(uid, Math.Min(pending, requested));
+        if (restored > 0f)
+            SetPending(uid, combat, pending - restored);
     }
 
     private void SetPending(EntityUid uid, CombatStaminaComponent combat, float value)
@@ -252,16 +324,18 @@ public sealed class CombatStaminaSystem : EntitySystem
         Dirty(uid, combat);
     }
 
-    private float RestoreStamina(EntityUid uid, float amount, StaminaComponent? stamina = null)
+    private float RestoreStamina(EntityUid uid, float amount, StaminaComponent? stamina = null, bool restoreWhileCritical = false)
     {
-        if (!float.IsFinite(amount) || amount <= 0f || !Resolve(uid, ref stamina, false) || stamina.Critical)
+        if (!float.IsFinite(amount) || amount <= 0f || !Resolve(uid, ref stamina, false) ||
+            stamina.Critical && !restoreWhileCritical)
             return 0f;
         amount = MathF.Min(amount, stamina.StaminaDamage);
         var before = stamina.StaminaDamage;
-        var previous = PushContext(uid, new ChangeContext(ChangeKind.Refund, amount));
+        var previous = PushContext(uid, new ChangeContext(ChangeKind.Refund, -amount));
         try
         {
-            _stamina.TakeStaminaDamage(uid, -amount, stamina, visual: false, ignoreResist: true, log: false);
+            _stamina.TakeStaminaDamage(uid, -amount, stamina, visual: false, ignoreResist: true, log: false,
+                restoreWhileCritical: restoreWhileCritical);
         }
         finally
         {

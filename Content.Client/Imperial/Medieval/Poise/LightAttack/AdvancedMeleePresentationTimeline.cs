@@ -32,13 +32,6 @@ public sealed class AdvancedMeleePresentationTimeline
         return baseTime + TimeSpan.FromTicks(ticksFromBase * tickLength + fraction);
     }
 
-    internal static bool InterruptedByParry(MsgAdvancedLightAttackCue cue, TimeSpan starts, TimeSpan ends, TimeSpan now)
-    {
-        var strike = cue.PresentationState == AdvancedMeleeVisualState.None ? cue.Strikes : cue.PresentationStrike;
-        return (cue.PresentationState is AdvancedMeleeVisualState.None or AdvancedMeleeVisualState.Scheduled) &&
-               starts < ends && starts <= now && cue.Started < starts && starts <= strike;
-    }
-
     public bool Accept(MsgAdvancedLightAttackCue message, NetEntity? localPlayer = null)
     {
         if (localPlayer == message.Attacker || Message is { } current && message.Revision <= current.Revision)
@@ -94,6 +87,7 @@ public sealed class AdvancedMeleePresentationTimeline
 
     public bool Due(TimeSpan simulationTime)
         => Message is { Presentation: not null } message &&
+           message.Phase != AdvancedLightAttackPhase.FeintPaused &&
            message.PresentationState is AdvancedMeleeVisualState.Scheduled or AdvancedMeleeVisualState.Confirmed &&
            simulationTime >= message.PresentationStrike;
 
