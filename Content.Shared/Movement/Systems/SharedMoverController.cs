@@ -2,10 +2,13 @@ using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
 using Content.Shared.ActionBlocker;
 using Content.Shared.CCVar;
+using Content.Shared.Damage.Components;
 using Content.Shared.Friction;
 using Content.Shared.Gravity;
 using Content.Shared.Imperial.Medieval.MobRiding;
+using Content.Shared.Imperial.Medieval.CombatSkills;
 using Content.Shared.Imperial.Medieval.Poise.CombatAim; // Imperial medieval edit
+using Content.Shared.Imperial.Medieval.Sprint;
 using Content.Shared.Inventory;
 using Content.Shared.Maps;
 using Content.Shared.Mobs.Systems;
@@ -34,20 +37,21 @@ namespace Content.Shared.Movement.Systems;
 /// </summary>
 public abstract partial class SharedMoverController : VirtualController
 {
-    [Dependency] private   readonly IConfigurationManager _configManager = default!;
+    [Dependency] private readonly IConfigurationManager _configManager = default!;
     [Dependency] private readonly MedievalCombatAimSystem _combatAim = default!; // Imperial medieval edit
+    [Dependency] private readonly SkillMovementSystem _skillMovement = default!;
     [Dependency] protected readonly IGameTiming Timing = default!;
-    [Dependency] private   readonly ITileDefinitionManager _tileDefinitionManager = default!;
-    [Dependency] private   readonly ActionBlockerSystem _blocker = default!;
-    [Dependency] private   readonly EntityLookupSystem _lookup = default!;
-    [Dependency] private   readonly InventorySystem _inventory = default!;
-    [Dependency] private   readonly MobStateSystem _mobState = default!;
-    [Dependency] private   readonly SharedAudioSystem _audio = default!;
-    [Dependency] private   readonly SharedContainerSystem _container = default!;
-    [Dependency] private   readonly SharedMapSystem _mapSystem = default!;
-    [Dependency] private   readonly SharedGravitySystem _gravity = default!;
-    [Dependency] private   readonly SharedTransformSystem _transform = default!;
-    [Dependency] private   readonly TagSystem _tags = default!;
+    [Dependency] private readonly ITileDefinitionManager _tileDefinitionManager = default!;
+    [Dependency] private readonly ActionBlockerSystem _blocker = default!;
+    [Dependency] private readonly EntityLookupSystem _lookup = default!;
+    [Dependency] private readonly InventorySystem _inventory = default!;
+    [Dependency] private readonly MobStateSystem _mobState = default!;
+    [Dependency] private readonly SharedAudioSystem _audio = default!;
+    [Dependency] private readonly SharedContainerSystem _container = default!;
+    [Dependency] private readonly SharedMapSystem _mapSystem = default!;
+    [Dependency] private readonly SharedGravitySystem _gravity = default!;
+    [Dependency] private readonly SharedTransformSystem _transform = default!;
+    [Dependency] private readonly TagSystem _tags = default!;
 
     protected EntityQuery<CanMoveInAirComponent> CanMoveInAirQuery;
     protected EntityQuery<FootstepModifierComponent> FootstepModifierQuery;
@@ -116,6 +120,24 @@ public abstract partial class SharedMoverController : VirtualController
     {
         base.UpdateAfterSolve(prediction, frameTime);
         UsedMobMovement.Clear();
+    }
+
+    /// <summary>
+    /// Checks the movement permission of the body itself, after relay routing.
+    /// Weightless contact and movement input are evaluated separately.
+    /// </summary>
+    public bool CanApplyMobMovement(EntityUid uid, InputMoverComponent mover, PhysicsComponent physics,
+        out bool inAirHelpless)
+    {
+        inAirHelpless = false;
+        if (!mover.CanMove)
+            return false;
+
+        if (PullableQuery.TryGetComponent(uid, out var pullable) && pullable.BeingPulled)
+            return false;
+
+        inAirHelpless = physics.BodyStatus != BodyStatus.OnGround && !CanMoveInAirQuery.HasComponent(uid);
+        return !inAirHelpless || _gravity.IsWeightless(uid);
     }
 
     /// <summary>
@@ -189,27 +211,25 @@ public abstract partial class SharedMoverController : VirtualController
         }
 
         // If we can't move then just use tile-friction / no movement handling.
-        if (!mover.CanMove
-            || !PhysicsQuery.TryComp(uid, out var physicsComponent)
-            || PullableQuery.TryGetComponent(uid, out var pullable) && pullable.BeingPulled)
+        if (!PhysicsQuery.TryComp(uid, out var physicsComponent) ||
+            !CanApplyMobMovement(uid, mover, physicsComponent, out var inAirHelpless))
         {
+            _skillMovement.CancelMotion(uid, physicsComponent);
             UsedMobMovement[uid] = false;
             return;
         }
 
-        // If the body is in air but isn't weightless then it can't move
-        var weightless = _gravity.IsWeightless(uid);
-        var inAirHelpless = false;
-
-        if (physicsComponent.BodyStatus != BodyStatus.OnGround && !CanMoveInAirQuery.HasComponent(uid))
+        // The skill supplies its own bounded physics velocity during the dash only.
+        // Mark mob movement as handled so the tile-friction controller does not apply a second brake.
+        if (_skillMovement.TryStep(uid, xform, physicsComponent, frameTime))
         {
-            if (!weightless)
-            {
-                UsedMobMovement[uid] = false;
-                return;
-            }
-            inAirHelpless = true;
+            UsedMobMovement[uid] = true;
+            SetWishDir((uid, mover), Vector2.Zero);
+            return;
         }
+
+        // A permitted helpless body must be weightless (already checked above).
+        var weightless = inAirHelpless || _gravity.IsWeightless(uid);
 
         UsedMobMovement[uid] = true;
 
@@ -623,6 +643,16 @@ public abstract partial class SharedMoverController : VirtualController
     private Vector2 AssertValidWish(InputMoverComponent mover, float walkSpeed, float sprintSpeed)
     {
         var (walkDir, sprintDir) = GetVelocityInput(mover);
+
+        // Imperial's Walk channel is the fast channel. Blend the final modified
+        // speeds here, so the ramp does not change physics velocity or refresh
+        // every movement modifier each tick.
+        if (TryComp<MedievalSprintComponent>(mover.Owner, out var sprint) && HasComp<StaminaComponent>(mover.Owner))
+        {
+            walkSpeed = MathHelper.Lerp(sprintSpeed, walkSpeed, (float)sprint.SprintProgress);
+            if (!sprint.Sprinting)
+                sprintSpeed = walkSpeed;
+        }
 
         var total = walkDir * walkSpeed + sprintDir * sprintSpeed;
 

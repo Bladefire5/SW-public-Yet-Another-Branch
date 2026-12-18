@@ -18,6 +18,7 @@ using Content.Shared.Imperial.Medieval.Lances;
 using Content.Shared.Wieldable.Components;
 using Content.Shared.Explosion;
 using Content.Shared.Imperial.Medieval.NPCCombat;
+using Content.Shared.Rejuvenate;
 using Content.Shared.StatusEffectNew;
 using Content.Shared.Stunnable;
 using Robust.Shared.Prototypes;
@@ -48,6 +49,23 @@ public sealed class PoiseSystem : EntitySystem
         SubscribeLocalEvent<PoiseComponent, MeleeHitResolvedEvent>(OnMeleeHitResolved);
         SubscribeLocalEvent<PoiseComponent, GetExplosionResistanceEvent>(OnExplosionResistance);
         SubscribeLocalEvent<PoiseComponent, CombatModeCheck>(OnCombatModeChange);
+        SubscribeLocalEvent<PoiseComponent, RejuvenateEvent>(OnRejuvenate);
+    }
+
+    private void OnRejuvenate(Entity<PoiseComponent> entity, ref RejuvenateEvent args)
+    {
+        var (uid, poise) = entity;
+        poise.PoiseDamage = 0;
+        poise.PoiseBroken = false;
+        poise.PoiseBreakPenaltiesSuppressed = false;
+        poise.PoiseBreakEnds = TimeSpan.Zero;
+        poise.PoiseRecoveryBlockedUntil = TimeSpan.Zero;
+        poise.PoiseRecoveryStarts = TimeSpan.Zero;
+        poise.NextPoiseRecoveryTick = TimeSpan.Zero;
+
+        _combatStamina.Clear(uid);
+        RemComp<ActivePoiseComponent>(uid);
+        Dirty(uid, poise);
     }
 
     private void OnAttacked(EntityUid uid, PoiseComponent component, AttackedEvent args)
@@ -60,9 +78,11 @@ public sealed class PoiseSystem : EntitySystem
     {
         var attack = args.Attack;
         var oldPoiseDamage = component.PoiseDamage;
-        if (attack.PoiseDamageOverride is > 0)
-            TakePoiseDamage(uid, attack.PoiseDamageOverride.Value, source: attack.User,
-                with: attack.Used == attack.User ? null : attack.Used);
+        if (attack.PoiseDamageOverride is > 0 and var poiseDamage)
+        {
+            var scaled = (int)Math.Min((long)poiseDamage * args.PoiseDamageMultiplier, int.MaxValue);
+            TakePoiseDamage(uid, scaled, source: attack.User, with: attack.Used == attack.User ? null : attack.Used);
+        }
 
         if (_net.IsServer && HasComp<NpcDefenseComponent>(uid) &&
             (args.DealtHealthDamage || component.PoiseDamage > oldPoiseDamage) &&
@@ -116,6 +136,73 @@ public sealed class PoiseSystem : EntitySystem
         return TryComp<CombatModeComponent>(uid, out var combatMode) && combatMode.IsInCombatMode;
     }
 
+    /// <summary>Skill expenditure uses actual poise units, and cannot break the user's poise.</summary>
+    public bool CanSpendPoise(EntityUid uid, int amount, PoiseComponent? component = null)
+    {
+        if (amount < 0 || !Resolve(uid, ref component, false) || !CanUsePoise(uid, component) || component.PoiseBroken)
+            return false;
+        return (long)component.PoiseDamage + amount < GetEffectivePoiseThreshold(component);
+    }
+
+    public bool TrySpendPoise(EntityUid uid, int amount, PoiseComponent? component = null)
+    {
+        if (!Resolve(uid, ref component, false) || !CanSpendPoise(uid, amount, component))
+            return false;
+        if (amount > 0)
+            ApplyPoiseDamage(uid, amount, component, log: false);
+        return true;
+    }
+
+    /// <summary>A short-lived reservation for one synchronous combat-skill payment.</summary>
+    internal readonly record struct SkillPoiseReservation(
+        EntityUid Owner,
+        PoiseComponent Component,
+        int DamageBefore,
+        int DamageAfter,
+        int Cost);
+
+    internal bool TryReserveSkillPoise(
+        EntityUid uid,
+        int amount,
+        out SkillPoiseReservation reservation)
+    {
+        reservation = default;
+        if (amount <= 0 || !TryComp<PoiseComponent>(uid, out var poise) ||
+            !CanSpendPoise(uid, amount, poise))
+        {
+            return false;
+        }
+
+        var after = (long)poise.PoiseDamage + amount;
+        if (after <= poise.PoiseDamage || after >= GetEffectivePoiseThreshold(poise) || after > int.MaxValue)
+            return false;
+
+        reservation = new SkillPoiseReservation(uid, poise, poise.PoiseDamage, (int)after, amount);
+        return true;
+    }
+
+    internal bool IsSkillPoiseReservationCurrent(in SkillPoiseReservation reservation)
+    {
+        return TryComp<PoiseComponent>(reservation.Owner, out var current) &&
+               ReferenceEquals(current, reservation.Component) &&
+               current.PoiseDamage == reservation.DamageBefore &&
+               CanSpendPoise(reservation.Owner, reservation.Cost, current) &&
+               reservation.DamageAfter < GetEffectivePoiseThreshold(current);
+    }
+
+    /// <summary>Writes only the resource balance; side effects are deferred until all resources commit.</summary>
+    internal void CommitSkillPoise(in SkillPoiseReservation reservation)
+    {
+        reservation.Component.PoiseDamage = reservation.DamageAfter;
+    }
+
+    internal void FinishSkillPoise(in SkillPoiseReservation reservation)
+    {
+        EnsureComp<ActivePoiseComponent>(reservation.Owner);
+        DelayPoiseRecovery(reservation.Owner, reservation.Component.PoiseRecoveryDelay, reservation.Component);
+        Dirty(reservation.Owner, reservation.Component);
+    }
+
     public void TakePoiseDamage(
     EntityUid uid,
     int amount,
@@ -137,19 +224,28 @@ public sealed class PoiseSystem : EntitySystem
         if (component.PoiseBroken)
             return;
 
-        // reduce the hit before accumulating damage or checking for a break.
+        // Guard Power intercepts the raw incoming poise before armor.
         var block = blockOrigin is { } position
             ? _medievalBlocking.GetBlockAgainst(uid, position)
             : _medievalBlocking.GetBlockAgainst(uid, source);
-        var resistedAmount = MathF.Round(amount * GetPoiseDamageCoefficient(uid) *
-            (block?.PoiseAndStaminaCoefficient ?? 1f) * _medievalBlocking.GetOffBalancePoiseMultiplier(uid, source),
+        var penalty = 0f;
+        var absorbed = block is { } guard && _medievalBlocking.TryAbsorbGuardPoise(uid, guard, amount, out penalty);
+        // A successful absorption returns zero unless this hit broke the guard.
+        // The one-time penalty gets armor protection but never the new debuff multiplier.
+        if (absorbed && penalty <= 0f)
+            return;
+
+        var raw = absorbed ? penalty : amount;
+        var coefficient = absorbed ? 1f : (block?.PoiseCoefficient ?? 1f) *
+            _medievalBlocking.GetOffBalancePoiseMultiplier(uid, source);
+        var resistedAmount = MathF.Round(raw * GetPoiseDamageCoefficient(uid) * coefficient,
             MidpointRounding.AwayFromZero);
         if (!float.IsFinite(resistedAmount) || resistedAmount <= 0f)
             return;
 
-        amount = (int) Math.Min((double) resistedAmount, int.MaxValue);
+        amount = (int)Math.Min((double)resistedAmount, int.MaxValue);
         // ordinary hits use resistance; combat-exit damage enters below it.
-        ApplyPoiseDamage(uid, amount, component, source, with, log);
+        ApplyPoiseDamage(uid, amount, component, source, with, log, allowBreak: !absorbed);
     }
 
     private void ApplyPoiseDamage(
@@ -158,12 +254,20 @@ public sealed class PoiseSystem : EntitySystem
         PoiseComponent component,
         EntityUid? source = null,
         EntityUid? with = null,
-        bool log = true)
+        bool log = true,
+        bool allowBreak = true)
     {
         var oldDamage = component.PoiseDamage;
+        var threshold = GetEffectivePoiseThreshold(component);
+        if (!allowBreak)
+        {
+            // Never lower existing damage (e.g. a changed armor threshold).
+            amount = (int)Math.Min(amount, Math.Max(0L, (long)threshold - 1 - oldDamage));
+            if (amount <= 0)
+                return;
+        }
 
-        component.PoiseDamage = (int) Math.Clamp((long) component.PoiseDamage + amount, 0,
-            GetEffectivePoiseThreshold(component));
+        component.PoiseDamage = (int)Math.Clamp((long)component.PoiseDamage + amount, 0, threshold);
 
         var actualDamage = component.PoiseDamage - oldDamage;
 
@@ -509,4 +613,3 @@ public sealed class PoiseSystem : EntitySystem
     }
 
 }
-
