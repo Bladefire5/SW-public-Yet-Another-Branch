@@ -98,6 +98,17 @@ public sealed partial class AdvancedAttackSystem : EntitySystem
     {
         if (GetPresetChargeEnabled(component) == true && !HasComp<ChargedAttackComponent>(uid))
             AddComp<ChargedAttackComponent>(uid).GrantedByPreset = true;
+
+        // The preset owns configuration; the entity owns separate runtime state.
+        // Only the server grants components, just like the preset-granted charge.
+        var skills = _prototypes.Index(component.Preset).CombatSkillComponents;
+        foreach (var entry in skills.Values)
+        {
+            var type = entry.Component.GetType();
+            if (!HasComp(uid, type))
+                (component.PresetGrantedSkillComponents ??= new()).Add(type);
+        }
+        EntityManager.AddComponents(uid, skills, removeExisting: false);
     }
 
     public bool TryGetChargedAttack(EntityUid weapon, [NotNullWhen(true)] out ChargedAttackComponent? charge,
@@ -158,7 +169,14 @@ public sealed partial class AdvancedAttackSystem : EntitySystem
 
         var angle = GetAttackArc(advanced, melee, charged: false);
         contacts = _melee.LightAttackArcRaycast(userMap.Position, direction.ToWorldAngle(),
-            Angle.FromDegrees(angle), melee.Range, userMap.MapId, user, weapon);
+            Angle.FromDegrees(angle), GetAttackRange(advanced, melee), userMap.MapId, user, weapon);
+        return SelectLightContactTarget(user, weapon, advanced.AttackId, userMap, contacts, npcTarget);
+    }
+
+    // Pure contact selection, shared by strike resolution and cosmetic observer prediction.
+    public EntityUid? SelectLightContactTarget(EntityUid user, EntityUid weapon, uint attackId,
+        MapCoordinates userMap, MedievalMeleeRaycastContacts contacts, NetEntity? npcTarget = null)
+    {
         var hits = contacts.Targets;
 
         if (_lockOn.UsesNpcMeleeTargeting(user))
@@ -206,15 +224,22 @@ public sealed partial class AdvancedAttackSystem : EntitySystem
 
         // The same swing produces the same roll during prediction and replay.
         var orderedTies = ties.OrderBy(id => GetNetEntity(id).Id).ToArray();
-        var seed = unchecked(((int)advanced.AttackId * 397 ^ GetNetEntity(weapon).Id) * 397 ^ GetNetEntity(user).Id);
+        var seed = unchecked(((int)attackId * 397 ^ GetNetEntity(weapon).Id) * 397 ^ GetNetEntity(user).Id);
         var random = new System.Random(seed);
         return orderedTies[random.Next(orderedTies.Length)];
     }
 
     public float GetWindup(AdvancedLightAttackComponent component)
     {
-        var windup = component.Windup ?? _prototypes.Index(component.Preset).Windup;
+        var windup = component.SkillAttackSettings?.WindupSeconds ??
+                     component.Windup ?? _prototypes.Index(component.Preset).Windup;
         return float.IsFinite(windup) ? MathF.Max(0f, windup) : 0f;
+    }
+
+    public float GetAttackRange(AdvancedLightAttackComponent component, MeleeWeaponComponent melee)
+    {
+        var range = component.SkillAttackSettings?.Range ?? melee.Range;
+        return float.IsFinite(range) ? MathF.Max(0f, range) : 0f;
     }
 
     public float GetChargeWindup(AdvancedLightAttackComponent component)
@@ -233,9 +258,9 @@ public sealed partial class AdvancedAttackSystem : EntitySystem
 
     public float GetAttackArc(AdvancedLightAttackComponent component, MeleeWeaponComponent melee, bool charged)
     {
-        var angle = charged
+        var angle = component.SkillAttackSettings?.RaycastArcDegrees ?? (charged
             ? (float)GetChargedAttackArc(component, melee).Degrees
-            : component.RaycastArc ?? _prototypes.Index(component.Preset).RaycastArc;
+            : component.RaycastArc ?? _prototypes.Index(component.Preset).RaycastArc);
         return float.IsFinite(angle) ? Math.Clamp(angle, 0f, 360f) : 30f;
     }
 
@@ -322,7 +347,7 @@ public sealed partial class AdvancedAttackSystem : EntitySystem
         // Weapon selection can raise an event that replaces the component.
         var pending = component.Deleted ? IsPending(weapon.Value) : IsPending(component);
         // Once charging ends, releasing only clears the input latch.
-        if (pending && !component.FrozenChargeAt.HasValue && _timing.CurTime < component.ChargeEnds)
+        if (pending && !component.ParryCounterattack && !component.FrozenChargeAt.HasValue && _timing.CurTime < component.ChargeEnds)
         {
             // Release publishes its exact aim and revised strike time together.
             TryUpdateAim(user, new AdvancedLightAttackAimEvent(message.Weapon, message.AttackId, null, message.Coordinates), publish: false);
@@ -381,13 +406,22 @@ public sealed partial class AdvancedAttackSystem : EntitySystem
            (component.ParriedAttackStartDelayUntil > _timing.CurTime || component.ParryAttackStartDelayUntil > _timing.CurTime);
 
     public bool TryBegin(EntityUid user, EntityUid weapon, MeleeWeaponComponent melee, LightAttackEvent attack, bool charged = false)
-        => TryBegin(user, weapon, melee, attack, charged, npcHeavy: null);
+        => TryBegin(user, weapon, melee, attack, charged, npcHeavy: null, skillAttack: null, initialDamageMultiplier: 1f);
 
     private bool TryBegin(EntityUid user, EntityUid weapon, MeleeWeaponComponent melee, LightAttackEvent attack,
-        bool charged, NpcHeavyStrike? npcHeavy)
+        bool charged, NpcHeavyStrike? npcHeavy, AdvancedSkillAttackSettings? skillAttack = null,
+        float initialDamageMultiplier = 1f, Func<bool>? commitActivation = null)
     {
-        if (!TryComp<AdvancedLightAttackComponent>(weapon, out var component) || IsPending(component) ||
-            melee.NextAttack > _timing.CurTime || IsAttackStartLocked(user))
+        if (!TryComp<AdvancedLightAttackComponent>(weapon, out var component))
+            return false;
+
+        if (IsPending(component))
+            return false;
+
+        if (melee.NextAttack > _timing.CurTime && skillAttack?.BypassWeaponReadiness != true)
+            return false;
+
+        if (IsAttackStartLocked(user))
             return false;
 
         if (!_blocking.CanStartMeleeAttack(user))
@@ -397,23 +431,37 @@ public sealed partial class AdvancedAttackSystem : EntitySystem
         if (charged && !TryGetChargedAttack(weapon, out charge, component))
             return false;
 
-        if (!CanContinue(user, weapon, melee) || !_melee.CheckAdvancedLightAttackAttempt(user, weapon))
+        if (!CanContinue(user, weapon, melee, skillAttack))
             return false;
 
-        var rate = _melee.GetAttackRate(weapon, user, melee);
-        if (!float.IsFinite(rate) || rate <= 0f ||
-            !TryGetEntity(attack.Coordinates.NetEntity, out var coordinateEntity))
+        if (!_melee.CheckAdvancedLightAttackAttempt(user, weapon))
+            return false;
+
+        var rate = skillAttack == null ? _melee.GetAttackRate(weapon, user, melee) : 1f;
+        if (!float.IsFinite(rate))
+            return false;
+
+        if (rate <= 0f)
+            return false;
+
+        if (!TryGetEntity(attack.Coordinates.NetEntity, out var coordinateEntity))
             return false;
         var coordinates = new EntityCoordinates(coordinateEntity.Value, attack.Coordinates.Position);
         if (!coordinates.IsValid(EntityManager))
             return false;
         var map = _transform.ToMapCoordinates(coordinates);
-        if (!float.IsFinite(map.Position.X) || !float.IsFinite(map.Position.Y) || map.MapId != Transform(user).MapID)
+        if (map.MapId != Transform(user).MapID)
+            return false;
+
+        if (!float.IsFinite(map.Position.X) || !float.IsFinite(map.Position.Y))
             return false;
 
         // Repeated requests for the same weapon cannot restart a wind-up. Input
         // IDs are monotonic for a given wielder, and never choose server timing.
         if (component.Attacker == user && attack.AttackId != 0 && attack.AttackId <= component.AttackId)
+            return false;
+
+        if (commitActivation != null && !commitActivation())
             return false;
 
         _blocking.EndBlockForCounterattack(user);
@@ -425,15 +473,24 @@ public sealed partial class AdvancedAttackSystem : EntitySystem
         component.PendingAttack = new LightAttackEvent(attack.Target, attack.Weapon, attack.Coordinates, id);
         component.CommittedStamina = default;
         component.FeintPauseAt = null;
+        component.FeintPauseExtension = TimeSpan.Zero;
+        component.FeintRecommitDamageBonus = 0f;
         component.FeintRecommitted = false;
         component.FrozenChargeAt = null;
         component.IsCharged = charged;
         component.ParryCounterattack = false;
+        component.SkillAttackSettings = skillAttack?.Clone();
+        component.SkillWindupOpen = skillAttack?.ModificationLeadSeconds != null;
+        component.SkillAttackDamageMultiplier = skillAttack == null ? 1f : initialDamageMultiplier;
         component.NpcHeavyStrike = npcHeavy;
         component.NpcHeavyArc = npcHeavy?.ArcDegrees;
         component.SecondaryHeld = charged || npcHeavy != null && HasComp<NpcPlayerCombatComponent>(user);
         component.Phase = AdvancedLightAttackPhase.Preparing;
-        component.PrimaryHeld = !charged && npcHeavy == null;
+        component.PrimaryHeld = skillAttack == null;
+        if (charged)
+            component.PrimaryHeld = false;
+        if (npcHeavy != null)
+            component.PrimaryHeld = false;
         component.UsesPrimaryLatch = component.PrimaryHeld;
         component.Started = _timing.CurTime;
         component.CueStarts = component.Started + TickDuration(InputDelay, _timing.TickRate, _timing.TickPeriod);
@@ -464,12 +521,41 @@ public sealed partial class AdvancedAttackSystem : EntitySystem
         return true;
     }
 
-    private bool CanContinue(EntityUid user, EntityUid weapon, MeleeWeaponComponent melee)
-        => !TerminatingOrDeleted(user) && !Paused(user) && !Paused(weapon) &&
-           _combat.IsInCombatMode(user) && _melee.IsAdvancedWeaponHeldOrSelected(user, weapon) &&
-           _blocker.CanAttack(user, weapon: (weapon, melee)) &&
-           (!(TryComp<ChargedAttackComponent>(weapon, out var charge) && charge.CurrentAttacking) ||
-            TryComp<AdvancedLightAttackComponent>(weapon, out var advanced) && advanced.IsCharged && IsPending(advanced));
+    private bool CanContinue(EntityUid user, EntityUid weapon, MeleeWeaponComponent melee,
+        AdvancedSkillAttackSettings? skillAttack = null)
+    {
+        if (TerminatingOrDeleted(user))
+            return false;
+
+        if (Paused(user))
+            return false;
+
+        if (Paused(weapon))
+            return false;
+
+        if (skillAttack?.RequireCombatMode != false && !_combat.IsInCombatMode(user))
+            return false;
+
+        if (!_melee.IsAdvancedWeaponHeldOrSelected(user, weapon))
+            return false;
+
+        if (!_blocker.CanAttack(user, weapon: (weapon, melee)))
+            return false;
+
+        if (TryComp<ChargedAttackComponent>(weapon, out var charge) && charge.CurrentAttacking)
+        {
+            if (!TryComp<AdvancedLightAttackComponent>(weapon, out var advanced))
+                return false;
+
+            if (!advanced.IsCharged)
+                return false;
+
+            if (!IsPending(advanced))
+                return false;
+        }
+
+        return true;
+    }
 
     public void ReleasePrimary(EntityUid weapon)
     {
@@ -518,7 +604,7 @@ public sealed partial class AdvancedAttackSystem : EntitySystem
         if (map.MapId != userTransform.MapID)
             return false;
 
-        var range = component.NpcHeavyStrike?.Range ?? melee.Range;
+        var range = component.NpcHeavyStrike?.Range ?? GetAttackRange(component, melee);
         EntityUid? target = null;
         if (message.Target is { } netTarget && TryGetEntity(netTarget, out var resolved) &&
             !TerminatingOrDeleted(resolved) && resolved != weapon &&
@@ -560,7 +646,11 @@ public sealed partial class AdvancedAttackSystem : EntitySystem
 
             if (!IsPending(component))
                 continue;
-            var canContinue = CanContinue(user, weapon, melee) && melee.NextAttack <= _timing.CurTime;
+            var skillAttack = component.SkillAttackSettings;
+            var canContinue = CanContinue(user, weapon, melee, skillAttack);
+            if (canContinue && skillAttack?.BypassWeaponReadiness != true)
+                canContinue = melee.NextAttack <= _timing.CurTime;
+
             var canUseNpcHeavy = HasComp<ActiveNPCComponent>(user) || HasComp<NpcPlayerCombatComponent>(user);
             if (!canContinue || (component.NpcHeavyStrike != null && !canUseNpcHeavy))
             {
@@ -570,22 +660,32 @@ public sealed partial class AdvancedAttackSystem : EntitySystem
 
             if (component.Phase == AdvancedLightAttackPhase.Preparing && _timing.CurTime >= component.CueStarts)
             {
-                var rate = _melee.GetAttackRate(weapon, user, melee);
+                var rate = skillAttack == null ? _melee.GetAttackRate(weapon, user, melee) : 1f;
                 if (!float.IsFinite(rate) || rate <= 0f || !_melee.CheckAdvancedLightAttackAttempt(user, weapon))
                 {
                     Cancel(weapon, component);
                     continue;
                 }
-                if (!component.FeintRecommitted && !TryPayInitialStamina(user, weapon, component, melee))
+                if (skillAttack == null && !component.FeintRecommitted)
                 {
-                    Cancel(weapon, component);
-                    continue;
+                    if (!TryPayInitialStamina(user, weapon, component, melee))
+                    {
+                        Cancel(weapon, component);
+                        continue;
+                    }
                 }
 
                 component.Phase = AdvancedLightAttackPhase.Windup;
                 _aim.RefreshNpcWindupSpeed(user);
                 if (component.IsCharged && !component.FeintRecommitted)
                     _charged.BeginAdvancedWindup(weapon, user, component.CueStarts);
+                Publish(weapon, component);
+            }
+
+            // Publish the final schedule through the existing cue, not a second timeline.
+            if (component.SkillWindupOpen && !CanModifySkillAttack(component, _timing.CurTime))
+            {
+                component.SkillWindupOpen = false;
                 Publish(weapon, component);
             }
 
@@ -596,7 +696,7 @@ public sealed partial class AdvancedAttackSystem : EntitySystem
                 PublishNpcDefenseThreat(user, weapon, melee, component);
 
             if (component.Phase == AdvancedLightAttackPhase.Windup && _timing.CurTime >= component.Strikes &&
-                component.PendingAttack is { } attack)
+                component.PendingAttack is { } attack && !IsAwaitingCounterattackParry(user, component))
                 CompleteWindup(user, weapon, melee, component, attack);
         }
     }
@@ -632,11 +732,15 @@ public sealed partial class AdvancedAttackSystem : EntitySystem
         var strikeWeapon = melee;
         if (strikeWeapon.Deleted && !TryComp(weapon, out strikeWeapon))
             return;
-        if (strikeWeapon.NextAttack > _timing.CurTime || !CanContinue(user, weapon, strikeWeapon))
+        var skillAttack = component.SkillAttackSettings;
+        if (skillAttack?.BypassWeaponReadiness != true && strikeWeapon.NextAttack > _timing.CurTime)
+            return;
+
+        if (!CanContinue(user, weapon, strikeWeapon, skillAttack))
             return;
 
         var aim = component.PendingAttack!;
-        var range = component.NpcHeavyStrike?.Range ?? strikeWeapon.Range;
+        var range = component.NpcHeavyStrike?.Range ?? GetAttackRange(component, strikeWeapon);
         var coordinates = GetNetCoordinates(_aim.GetStrikeCoordinates(user, range, aim.Coordinates));
         var accepted = new LightAttackEvent(aim.Target, attack.Weapon, coordinates, component.AttackId);
         // CanContinue raises attack events. Read the presentation actor and weapon after those callbacks.
@@ -645,20 +749,47 @@ public sealed partial class AdvancedAttackSystem : EntitySystem
             CaptureScheduledPresentation(presentationUser, presentationMelee, component, coordinates);
         component.PendingAttack = null;
         component.FeintPauseAt = null;
+        component.SkillWindupOpen = false;
         component.Phase = AdvancedLightAttackPhase.Recovery;
         _aim.RefreshNpcWindupSpeed(user);
-        component.UsesPrimaryLatch = !charged && !npcHeavy;
+        if (skillAttack == null)
+            component.UsesPrimaryLatch = !charged && !npcHeavy;
         Publish(weapon, component);
 
-        if (npcHeavy)
+        try
         {
-            if (_melee.CompleteAdvancedNpcHeavyAttack(user, weapon, melee, accepted, attack.AttackId))
-                RecordNpcSwing(user, heavy: true);
+            if (npcHeavy)
+            {
+                if (_melee.CompleteAdvancedNpcHeavyAttack(user, weapon, melee, accepted, attack.AttackId))
+                    RecordNpcSwing(user, heavy: true);
+            }
+            else if (charge != null)
+                _melee.CompleteAdvancedChargedAttack(user, weapon, melee, accepted, charge, attack.AttackId);
+            else if (_melee.CompleteAdvancedLightAttack(user, weapon, melee, accepted))
+                RecordNpcSwing(user, heavy: false);
         }
-        else if (charge != null)
-            _melee.CompleteAdvancedChargedAttack(user, weapon, melee, accepted, charge, attack.AttackId);
-        else if (_melee.CompleteAdvancedLightAttack(user, weapon, melee, accepted))
-            RecordNpcSwing(user, heavy: false);
+        finally
+        {
+            // Damage was captured by the strike before any deferred defensive confirmation.
+            // A miss, rejected strike or parry cannot carry the bonus into another attack.
+            var changed = false;
+            if (component.FeintPauseExtension != TimeSpan.Zero || component.FeintRecommitDamageBonus != 0f)
+            {
+                component.FeintPauseExtension = TimeSpan.Zero;
+                component.FeintRecommitDamageBonus = 0f;
+                changed = true;
+            }
+
+            if (component.SkillAttackSettings != null)
+            {
+                component.SkillAttackSettings = null;
+                component.SkillAttackDamageMultiplier = 1f;
+                changed = true;
+            }
+
+            if (changed && !component.Deleted)
+                Dirty(weapon, component);
+        }
     }
 
     public void Cancel(EntityUid weapon, AdvancedLightAttackComponent component)
@@ -669,6 +800,11 @@ public sealed partial class AdvancedAttackSystem : EntitySystem
             return;
         component.PendingAttack = null;
         component.FeintPauseAt = null;
+        component.FeintPauseExtension = TimeSpan.Zero;
+        component.FeintRecommitDamageBonus = 0f;
+        component.SkillAttackSettings = null;
+        component.SkillWindupOpen = false;
+        component.SkillAttackDamageMultiplier = 1f;
         component.PresentationState = AdvancedMeleeVisualState.Cancelled;
         component.Phase = AdvancedLightAttackPhase.Idle;
         component.NpcHeavyStrike = null;
@@ -698,41 +834,6 @@ public sealed partial class AdvancedAttackSystem : EntitySystem
 
         wielder.ParriedAttackStartDelayUntil = until;
         Dirty(user, wielder);
-    }
-
-    public void AccelerateParryCounterattacks(EntityUid defender, EntityUid opponent)
-    {
-        if (!_net.IsServer)
-            return;
-
-        var now = _timing.CurTime;
-        var strike = now + TickDuration(InputDelay, _timing.TickRate, _timing.TickPeriod);
-        var attacks = EntityQueryEnumerator<AdvancedLightAttackComponent, MeleeWeaponComponent>();
-        while (attacks.MoveNext(out var weapon, out var attack, out var melee))
-        {
-            if (attack.Attacker != defender || !IsPending(attack) || attack.PendingAttack == null)
-                continue;
-
-            if (attack.Strikes <= strike || !CanContinue(defender, weapon, melee) || AdvanceFeint(defender, weapon, attack))
-                continue;
-
-            // A false release cannot be turned into a real strike by a parry.
-            if (attack.IsCharged && attack.FeintPauseAt.HasValue)
-                continue;
-
-            attack.ParryCounterattack = true;
-            attack.CueStarts = now;
-            attack.Strikes = strike;
-            if (attack.IsCharged)
-            {
-                // Preserve power already committed on release, or freeze the charge at confirmation.
-                if (now < attack.ChargeEnds)
-                    attack.ChargeEnds = now;
-                attack.StrikeCueStarts = now;
-            }
-
-            Publish(weapon, attack, opponent);
-        }
     }
 
     public void CancelPendingMeleeAttacks(EntityUid user)
@@ -777,7 +878,8 @@ public sealed partial class AdvancedAttackSystem : EntitySystem
         Dirty(user, component);
     }
 
-    private void Publish(EntityUid weapon, AdvancedLightAttackComponent component, EntityUid? opponent = null)
+    private void Publish(EntityUid weapon, AdvancedLightAttackComponent component, EntityUid? opponent = null,
+        bool includeOwner = false)
     {
         UpdateScheduledPresentation(weapon, component);
         component.Revision++;
@@ -809,11 +911,17 @@ public sealed partial class AdvancedAttackSystem : EntitySystem
             ParryCounterattack = component.ParryCounterattack,
             FeintPauseAt = component.FeintPauseAt,
             NpcHeavyArc = component.NpcHeavyArc,
+            SkillAttackArc = component.SkillAttackSettings?.RaycastArcDegrees,
+            SkillWindupOpen = component.SkillWindupOpen,
             PresentationState = component.PresentationState,
             PresentationStrike = component.PresentationStrike,
             Presentation = component.Presentation,
         };
         var recipients = Filter.PvsExcept(user);
+        if ((includeOwner || component.ParryCounterattack ||
+            component.PresentationState == AdvancedMeleeVisualState.Confirmed && UsesServerSwingCue(user, component)) &&
+            _players.TryGetSessionByEntity(user, out var owner))
+            recipients.AddPlayer(owner);
         if (opponent is { } target && target != user && _players.TryGetSessionByEntity(target, out var session))
             recipients.AddPlayer(session);
 
@@ -843,5 +951,12 @@ public sealed partial class AdvancedAttackSystem : EntitySystem
 
         if (TryComp<ChargedAttackComponent>(uid, out var charge) && charge.GrantedByPreset)
             RemComp(uid, charge);
+
+        if (component.PresetGrantedSkillComponents is { } granted)
+        {
+            foreach (var type in granted)
+                RemComp(uid, type);
+            component.PresetGrantedSkillComponents = null;
+        }
     }
 }
