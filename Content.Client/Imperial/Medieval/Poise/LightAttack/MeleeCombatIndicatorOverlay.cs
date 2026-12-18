@@ -14,6 +14,7 @@ internal enum AttackCueTint : byte
     BelowMinimumCharge,
     RangedCharge,
     FeintPaused,
+    AwaitingStrike,
 }
 
 internal readonly record struct MeleeBlockAfterimage(MapId Map, Vector2 Center, float Height, Angle Heading,
@@ -32,6 +33,7 @@ internal readonly record struct MeleeCombatIndicator(
     int GuardWidth,
     bool Parry,
     bool ActiveGuard,
+    bool PreparingGuard,
     float DefenseProgress,
     MeleeOffBalanceArc? OffBalance,
     float? GuardCooldownRemaining,
@@ -63,8 +65,8 @@ internal sealed class MeleeCombatIndicatorOverlay : Overlay
     private static readonly Color StrikeCueTint = Color.FromHex("#FF4040");
     private static readonly Color ParryWindowTint = Color.FromHex("#FFFF40");
     private static readonly Color BelowMinimumChargeTint = Color.FromHex("#808080");
-    private static readonly Color RangedChargeTint = Color.FromHex("#FF8C00");
-    private static readonly Color FeintPausedTint = Color.FromHex("#9a36ffaf");
+    private static readonly Color RangedChargeTint = Color.FromHex("#ffce93");
+    private static readonly Color FeintPausedTint = Color.FromHex("#d261ff");
     private static readonly Color ActiveGuardTint = Color.FromHex("#6096FF");
     private static readonly Color StanceGuardTint = Color.FromHex("#A7DCFF");
 
@@ -230,6 +232,7 @@ internal sealed class MeleeCombatIndicatorOverlay : Overlay
         AttackCueTint.BelowMinimumCharge => BelowMinimumChargeTint,
         AttackCueTint.RangedCharge => RangedChargeTint,
         AttackCueTint.FeintPaused => FeintPausedTint,
+        AttackCueTint.AwaitingStrike => Color.White,
         _ => Color.White,
     };
 
@@ -298,7 +301,7 @@ internal sealed class MeleeCombatIndicatorOverlay : Overlay
         var heading = sectors == total ? Angle.Zero : indicator.GuardHeading;
         var start = -sectors * 0.5;
         var end = start + sectors;
-        var last = (int) Math.Ceiling(end);
+        var last = (int)Math.Ceiling(end);
         var style = indicator.DefenseSprites;
         var active = indicator.ActiveGuard || offBalance != null;
         var sprites = offBalance?.Sprites ?? (active ? style.ActiveGuard : style.ToggleGuard);
@@ -310,7 +313,7 @@ internal sealed class MeleeCombatIndicatorOverlay : Overlay
             indicator.Center + guardBounds.TopRight * radius);
 
         (Texture Frame, Texture? Fill)? fullSector = null;
-        for (var slot = (int) Math.Floor(start); slot < last; slot++)
+        for (var slot = (int)Math.Floor(start); slot < last; slot++)
         {
             var (frame, fill) = slot < start ? SampleTile(sprites.CounterclockwiseHalf)
                 : slot + 1 > end ? SampleTile(sprites.ClockwiseHalf)
@@ -323,7 +326,7 @@ internal sealed class MeleeCombatIndicatorOverlay : Overlay
             else
             {
                 handle.DrawTextureRect(frame, tileBounds);
-                if (fill != null)
+                if (fill != null && !indicator.PreparingGuard)
                     handle.DrawTextureRect(fill, tileBounds, fillTint);
             }
         }
@@ -432,8 +435,8 @@ internal sealed class MeleeCombatIndicatorOverlay : Overlay
             return point;
 
         return new Vector2(
-            (float) (basis.Cos * point.X - basis.Sin * point.Y),
-            (float) (basis.Sin * point.X + basis.Cos * point.Y));
+            (float)(basis.Cos * point.X - basis.Sin * point.Y),
+            (float)(basis.Sin * point.X + basis.Cos * point.Y));
     }
 
     private static (Texture Source, Vector2 Origin, Vector2 Scale) GetTextureRegion(Texture texture)
@@ -443,7 +446,7 @@ internal sealed class MeleeCombatIndicatorOverlay : Overlay
 
         // Primitives draw from the atlas sheet using UVs for the selected frame.
         var source = atlas.SourceTexture;
-        var size = (Vector2) source.Size;
+        var size = (Vector2)source.Size;
         var origin = new Vector2(atlas.SubRegion.Left, source.Height - atlas.SubRegion.Bottom) / size;
         return (source, origin, atlas.SubRegion.Size / size);
     }
