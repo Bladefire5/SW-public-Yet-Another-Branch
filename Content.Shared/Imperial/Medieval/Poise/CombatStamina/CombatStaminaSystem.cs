@@ -3,7 +3,6 @@ using Content.Shared.Damage.Components;
 using Content.Shared.Damage.Systems;
 using Content.Shared.Inventory;
 using Content.Shared.Imperial.Medieval.NPCCombat;
-using Content.Shared.Rejuvenate;
 using Robust.Shared.Network;
 using Robust.Shared.Player;
 using Robust.Shared.Timing;
@@ -23,7 +22,7 @@ public sealed class CombatStaminaSystem : EntitySystem
     [Dependency] private readonly INetManager _net = default!;
     [Dependency] private readonly ISharedPlayerManager _players = default!;
 
-    private enum ChangeKind : byte { Sprint, Parry, Refund, FeintRecommit }
+    private enum ChangeKind : byte { Parry, Refund, FeintRecommit }
     private readonly record struct ChangeContext(ChangeKind Kind, float FixedChange = 0f);
     private readonly Dictionary<EntityUid, ChangeContext> _contexts = new();
 
@@ -36,7 +35,6 @@ public sealed class CombatStaminaSystem : EntitySystem
         SubscribeLocalEvent<StaminaComponent, StaminaFinalChangeEvent>(OnFinalChange);
         SubscribeLocalEvent<StaminaComponent, StaminaNaturalRegenAttemptEvent>(OnNaturalRegen);
         SubscribeLocalEvent<StaminaComponent, StaminaDamageQueryEvent>(OnQuery);
-        SubscribeLocalEvent<PoiseComponent, RejuvenateEvent>(OnRejuvenate);
     }
 
     private bool Simulates(EntityUid uid) => _net.IsServer || _players.LocalEntity == uid;
@@ -65,13 +63,6 @@ public sealed class CombatStaminaSystem : EntitySystem
         if (!Simulates(uid))
             return;
         Advance(uid);
-        if (!_contexts.TryGetValue(uid, out var context) || context.Kind != ChangeKind.Sprint ||
-            !TryComp<CombatStaminaComponent>(uid, out var combat))
-            return;
-
-        // Match the final-change hook's actual units before checking affordability.
-        var cost = args.Cost * _stamina.UniversalStaminaDamageModifier;
-        args.CheckCost = CombatStaminaMath.SplitCost(GetPending(uid, combat), cost, combat.SprintMultiplier).NormalCost;
     }
 
     private void OnCostPaid(EntityUid uid, StaminaComponent stamina, ref StaminaCostPaidEvent args)
@@ -143,10 +134,10 @@ public sealed class CombatStaminaSystem : EntitySystem
 
             if (args.Value > 0f && TryComp<CombatStaminaComponent>(uid, out var combat))
             {
-                var multiplier = context.Kind == ChangeKind.Sprint ? combat.SprintMultiplier : 1f;
-                var split = CombatStaminaMath.SplitCost(GetPending(uid, combat), args.Value, multiplier);
+                var split = CombatStaminaMath.SplitCost(GetPending(uid, combat), args.Value, 1f);
                 args.Value = split.NormalCost;
-                SetPending(uid, combat, combat.Pending - split.CombatSpent);
+                if (split.CombatSpent > 0f)
+                    SetPending(uid, combat, combat.Pending - split.CombatSpent);
             }
         }
 
@@ -168,8 +159,6 @@ public sealed class CombatStaminaSystem : EntitySystem
             args.Value = stamina.StaminaDamage;
     }
 
-    private void OnRejuvenate(Entity<PoiseComponent> entity, ref RejuvenateEvent args) => Clear(entity.Owner);
-
     public float GetPending(EntityUid uid, CombatStaminaComponent? combat = null, StaminaComponent? stamina = null)
     {
         if (!Resolve(uid, ref combat, false) || !Resolve(uid, ref stamina, false))
@@ -183,23 +172,55 @@ public sealed class CombatStaminaSystem : EntitySystem
             ? Math.Clamp(combat.Pending, 0f, MathF.Max(0f, stamina.StaminaDamage))
             : 0f;
 
-    public bool CanFundSprint(EntityUid uid)
-        => Eligible(uid) && TryComp<StaminaComponent>(uid, out var stamina) && !stamina.Critical &&
-           GetPending(uid, stamina: stamina) > CombatStaminaMath.Epsilon;
-
-    public bool TrySpendSprint(EntityUid uid, float cost)
+    /// <summary>
+    /// Dedicated sprint transaction. The sprint system owns movement/exhaustion
+    /// eligibility; this method owns affordability and commits both balances.
+    /// Retains the pre-damage cancellation hook, but bypasses final-damage
+    /// interception and refundable-expenditure events.
+    /// </summary>
+    internal bool TrySpendSprint(EntityUid uid, StaminaComponent stamina, float cost)
     {
-        if (!float.IsFinite(cost) || cost < 0f)
+        var actualCost = cost * _stamina.UniversalStaminaDamageModifier;
+        if (!Simulates(uid))
             return false;
-        var previous = PushContext(uid, new ChangeContext(ChangeKind.Sprint));
-        try
-        {
-            return _stamina.TryTakeStamina(uid, cost, ignoreResist: true, log: false);
-        }
-        finally
-        {
-            RestoreContext(uid, previous);
-        }
+
+        if (stamina.Critical || stamina.CritThreshold <= 0f)
+            return false;
+
+        if (!float.IsFinite(cost) || cost < 0f ||
+            !float.IsFinite(actualCost) || actualCost < 0f)
+            return false;
+
+        var combat = CompOrNull<CombatStaminaComponent>(uid);
+        var multiplier = combat?.SprintMultiplier ?? 0f;
+        var pending = combat != null && Eligible(uid) ? GetPending(combat, stamina) : 0f;
+        var split = CombatStaminaMath.SplitCost(pending, actualCost, multiplier);
+        if (stamina.StaminaDamage + split.NormalCost >= stamina.CritThreshold)
+            return false;
+        if (actualCost == 0f)
+            return true;
+
+        // Preserve the expenditure cancellation contract (e.g. godmode and
+        // spawn protection). A cancellation waives the entire sprint fee.
+        // As before, sprint ignores resistance/event value changes.
+        var ev = new BeforeStaminaDamageEvent(cost) { Expenditure = true };
+        RaiseLocalEvent(uid, ref ev);
+        if (stamina.Critical)
+            return false;
+        if (ev.Cancelled)
+            return true;
+
+        // Re-read after the callback before committing either balance.
+        combat = CompOrNull<CombatStaminaComponent>(uid);
+        pending = combat != null && Eligible(uid) ? GetPending(combat, stamina) : 0f;
+        split = CombatStaminaMath.SplitCost(pending, actualCost, combat?.SprintMultiplier ?? 0f);
+        if (!_stamina.TryApplySprintExpenditure(stamina, split.NormalCost))
+            return false;
+        if (combat != null && split.CombatSpent > 0f)
+            SetPending(uid, combat, pending - split.CombatSpent);
+        if (split.NormalCost > 0f)
+            _stamina.CompleteSprintExpenditure(uid, stamina);
+        return true;
     }
 
     /// <summary>Spends the full fee in actual stamina units without creating a refundable balance.</summary>
@@ -359,7 +380,7 @@ public sealed class CombatStaminaSystem : EntitySystem
             _contexts.Remove(uid);
     }
 
-    private void Advance(EntityUid uid)
+    internal void Advance(EntityUid uid)
     {
         if (!Simulates(uid) || !TryComp<CombatStaminaComponent>(uid, out var combat) || combat.Pending <= 0f)
             return;
@@ -391,8 +412,10 @@ public sealed class CombatStaminaSystem : EntitySystem
         // Set the clock before invoking stamina: movement refresh callbacks may reenter.
         if (amount > 0f)
         {
-            var restored = RestoreStamina(uid, amount, stamina);
+            var restored = _stamina.RestoreCombatStamina(uid, stamina, amount);
             SetPending(uid, combat, MathF.Min(stamina.StaminaDamage, combat.Pending - restored));
+            if (restored > 0f)
+                _stamina.CompleteCombatStaminaRecovery(uid, stamina);
         }
         else if (combat.Pending > stamina.StaminaDamage)
             SetPending(uid, combat, stamina.StaminaDamage);
