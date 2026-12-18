@@ -59,23 +59,23 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
     [Dependency] private readonly MedievalMeleeRaycastSystem _medievalRaycast = default!; // Imperial medieval edit
     [Dependency] protected readonly IGameTiming Timing = default!;
     [Dependency] protected readonly IMapManager MapManager = default!;
-    [Dependency] private   readonly INetManager _netMan = default!;
-    [Dependency] private   readonly IPrototypeManager _protoManager = default!;
-    [Dependency] private   readonly IRobustRandom _random = default!;
+    [Dependency] private readonly INetManager _netMan = default!;
+    [Dependency] private readonly IPrototypeManager _protoManager = default!;
+    [Dependency] private readonly IRobustRandom _random = default!;
     [Dependency] protected readonly ISharedAdminLogManager AdminLogger = default!;
     [Dependency] protected readonly ActionBlockerSystem Blocker = default!;
     [Dependency] protected readonly DamageableSystem Damageable = default!;
-    [Dependency] private   readonly SharedHandsSystem _hands = default!;
-    [Dependency] private   readonly InventorySystem _inventory = default!;
-    [Dependency] private   readonly MeleeSoundSystem _meleeSound = default!;
+    [Dependency] private readonly SharedHandsSystem _hands = default!;
+    [Dependency] private readonly InventorySystem _inventory = default!;
+    [Dependency] private readonly MeleeSoundSystem _meleeSound = default!;
     [Dependency] protected readonly MobStateSystem MobState = default!;
-    [Dependency] private   readonly SharedAudioSystem _audio = default!;
+    [Dependency] private readonly SharedAudioSystem _audio = default!;
     [Dependency] protected readonly SharedCombatModeSystem CombatMode = default!;
     [Dependency] protected readonly SharedInteractionSystem Interaction = default!;
-    [Dependency] private   readonly SharedPhysicsSystem _physics = default!;
+    [Dependency] private readonly SharedPhysicsSystem _physics = default!;
     [Dependency] protected readonly SharedPopupSystem PopupSystem = default!;
     [Dependency] protected readonly SharedTransformSystem TransformSystem = default!;
-    [Dependency] private   readonly SharedStaminaSystem _stamina = default!;
+    [Dependency] private readonly SharedStaminaSystem _stamina = default!;
     [Dependency] private readonly NpcMeleeStaminaDamageSystem _npcStaminaDamage = default!; // imperial medieval
     [Dependency] private readonly ISharedPlayerManager _playerManager = default!; // imperial charged attack
     [Dependency] private readonly ChargedAttackSystem _chargedAttack = default!; // imperial charged attack
@@ -94,6 +94,9 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
     /// Maximum amount of targets allowed for a wide-attack.
     /// </summary>
     public const int MaxTargets = 5;
+
+    private const float HeavyCounterattackDamageMultiplier = 1.5f;
+    private const int HeavyCounterattackPoiseMultiplier = 2;
 
     /// <summary>
     /// If an attack is released within this buffer it's assumed to be full damage.
@@ -226,7 +229,7 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
 
     private void OnLightAttack(LightAttackEvent msg, EntitySessionEventArgs args)
     {
-        if (args.SenderSession.AttachedEntity is not {} user)
+        if (args.SenderSession.AttachedEntity is not { } user)
             return;
 
         if (!TryGetWeapon(user, out var weaponUid, out var weapon) ||
@@ -240,7 +243,7 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
 
     private void OnHeavyAttack(HeavyAttackEvent msg, EntitySessionEventArgs args)
     {
-        if (args.SenderSession.AttachedEntity is not {} user)
+        if (args.SenderSession.AttachedEntity is not { } user)
             return;
 
         if (!TryGetWeapon(user, out var weaponUid, out var weapon) ||
@@ -262,7 +265,7 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
 
     private void OnDisarmAttack(DisarmAttackEvent msg, EntitySessionEventArgs args)
     {
-        if (args.SenderSession.AttachedEntity is not {} user)
+        if (args.SenderSession.AttachedEntity is not { } user)
             return;
 
         if (TryGetWeapon(user, out var weaponUid, out var weapon))
@@ -272,13 +275,17 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
     /// <summary>
     /// Gets the total damage a weapon does, including modifiers like wielding and enablind/disabling
     /// </summary>
-    public DamageSpecifier GetDamage(EntityUid uid, EntityUid user, MeleeWeaponComponent? component = null)
+    public DamageSpecifier GetDamage(EntityUid uid, EntityUid user, MeleeWeaponComponent? component = null,
+        DamageSpecifier? baseDamage = null, bool? resistanceBypass = null, bool applyWeaponModifiers = true)
     {
         if (!Resolve(uid, ref component, false))
             return new DamageSpecifier();
 
-        var ev = new GetMeleeDamageEvent(uid, new(component.Damage * Damageable.UniversalMeleeDamageModifier), new(), user, component.ResistanceBypass);
-        RaiseLocalEvent(uid, ref ev);
+        var sourceDamage = baseDamage ?? component.Damage;
+        var ev = new GetMeleeDamageEvent(uid, new(sourceDamage * Damageable.UniversalMeleeDamageModifier), new(), user,
+            resistanceBypass ?? component.ResistanceBypass);
+        if (applyWeaponModifiers)
+            RaiseLocalEvent(uid, ref ev);
 
         // Imperial Medieval Skills start
         ev.RaisedOnUser = true;
@@ -454,6 +461,8 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
         StaminaCostPaidEvent stamina = default, bool releasingCharge = false)
     {
         var curTime = Timing.CurTime;
+        var skillAttack = completingAdvanced ? _advancedAttack.GetSkillAttackSettings(user, weaponUid) : null;
+        var bypassWeaponReadiness = skillAttack?.BypassWeaponReadiness == true;
 
         // Imperial medieval edit - neither an extra click nor a heavy packet may bypass preparation.
         if (!completingAdvanced && _advancedAttack.IsPending(weaponUid))
@@ -465,10 +474,10 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
         if (!_medievalBlocking.CanStartMeleeAttack(user))
             return false;
 
-        if (weapon.NextAttack > curTime)
+        if (weapon.NextAttack > curTime && !bypassWeaponReadiness)
             return false;
 
-        if (!CombatMode.IsInCombatMode(user))
+        if (!CombatMode.IsInCombatMode(user) && (skillAttack?.RequireCombatMode ?? true))
             return false;
 
         EntityUid? target = null;
@@ -521,7 +530,7 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
                 return _advancedAttack.TryBeginCharged(user, weaponUid, weapon, attack.Coordinates);
         }
 
-        var rate = GetAttackRate(weaponUid, user, weapon);
+        var rate = skillAttack == null ? GetAttackRate(weaponUid, user, weapon) : 1f;
         if (!float.IsFinite(rate) || rate <= 0f)
             return false;
         _medievalBlocking.EndBlockForCounterattack(user);
@@ -532,14 +541,20 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
         NpcHeavyStrike? npcHeavy = null;
         if (completingAdvanced)
         {
-            var recovery = fireRate;
-            if (attack is HeavyAttackEvent && TryComp<AdvancedLightAttackComponent>(weaponUid, out var advancedHeavy))
+            var recovery = skillAttack == null ? fireRate : TimeSpan.FromSeconds(skillAttack.RecoverySeconds);
+            if (skillAttack == null && attack is HeavyAttackEvent)
             {
-                npcHeavy = advancedHeavy.NpcHeavyStrike;
-                recovery = npcHeavy?.Recovery ?? TimeSpan.FromSeconds(_advancedAttack.GetChargedRecoverySeconds(advancedHeavy, rate));
+                if (TryComp<AdvancedLightAttackComponent>(weaponUid, out var advancedHeavy))
+                {
+                    npcHeavy = advancedHeavy.NpcHeavyStrike;
+                    recovery = npcHeavy?.Recovery ?? TimeSpan.FromSeconds(_advancedAttack.GetChargedRecoverySeconds(advancedHeavy, rate));
+                }
             }
 
-            weapon.NextAttack = curTime + recovery;
+            var skillRecoveryEnd = curTime + recovery;
+            weapon.NextAttack = skillAttack?.BypassWeaponReadiness == true && weapon.NextAttack > skillRecoveryEnd
+                ? weapon.NextAttack
+                : skillRecoveryEnd;
             swings = 1;
         }
         else
@@ -588,7 +603,9 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
                 ? committed.CommittedStamina
                 : stamina;
             string animation;
-            var swingArc = weapon.Angle;
+            var swingArc = skillAttack == null
+                ? weapon.Angle
+                : Angle.FromDegrees(skillAttack.AnimationAngleDegrees);
 
             switch (attack)
             {
@@ -619,8 +636,10 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
                     throw new NotImplementedException();
             }
 
+            var animationRange = skillAttack?.Range ?? npcHeavy?.Range ?? weapon.Range;
+            var attackAnimation = skillAttack?.Animation ?? animation;
             DoLungeAnimation(user, weaponUid, swingArc, TransformSystem.ToMapCoordinates(GetCoordinates(attack.Coordinates)),
-                npcHeavy?.Range ?? weapon.Range, animation, completingAdvanced); // Imperial medieval edit
+                animationRange, attackAnimation, completingAdvanced); // Imperial medieval edit
         }
 
         var attackEv = new MeleeAttackEvent(weaponUid);
@@ -677,7 +696,7 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
         var coords = GetCoordinates(attack.Coordinates);
         var selected = _advancedAttack.SelectLightRaycastTarget(user, weaponUid, weapon, coords, advanced,
             out var contacts, attack.Target);
-        var target = selected is { } hit ? GetNetEntity(hit) : (NetEntity?) null;
+        var target = selected is { } hit ? GetNetEntity(hit) : (NetEntity?)null;
         var resolved = new LightAttackEvent(target, attack.Weapon, attack.Coordinates, attack.AttackId);
         _playerManager.TryGetSessionByEntity(user, out var session);
         // The existing one-target attack path validates permission and resolves damage once.
@@ -702,9 +721,17 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
         MeleeWeaponComponent weapon, LightAttackEvent accepted, ChargedAttackComponent charged, uint attackId)
     {
         var advanced = Comp<AdvancedLightAttackComponent>(weaponUid);
-        var fractions = _advancedAttack.GetChargeFractions(advanced, advanced.ChargeEnds, advanced.MinimumChargeEnd, advanced.MaximumChargeEnd);
-        charged.Modifier = _advancedAttack.GetChargeDamageMultiplier(advanced, charged, fractions.Damage);
-        charged.PoiseChargeRatio = fractions.Poise;
+        if (advanced.ParryCounterattack)
+        {
+            charged.Modifier = 0f;
+            charged.PoiseChargeRatio = 0f;
+        }
+        else
+        {
+            var fractions = _advancedAttack.GetChargeFractions(advanced, advanced.ChargeEnds, advanced.MinimumChargeEnd, advanced.MaximumChargeEnd);
+            charged.Modifier = _advancedAttack.GetChargeDamageMultiplier(advanced, charged, fractions.Damage);
+            charged.PoiseChargeRatio = fractions.Poise;
+        }
         Dirty(weaponUid, charged);
         var coordinates = accepted.Coordinates;
         if (!TryGetEntity(coordinates.NetEntity, out _) || !GetCoordinates(coordinates).IsValid(EntityManager))
@@ -738,13 +765,23 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
         MeleeWeaponComponent component, ICommonSession? session, MedievalMeleeRaycastContacts? contacts) // Imperial medieval edit
     {
         // If I do not come back later to fix Light Attacks being Heavy Attacks you can throw me in the spider pit -Errant
-        var damage = GetDamage(meleeUid, user, component);
-        var damageModifier = GetHeavyDamageModifier(meleeUid, user, component);
+        var skillAttack = _advancedAttack.GetSkillAttackSettings(user, meleeUid);
+        var damage = skillAttack == null
+            ? GetDamage(meleeUid, user, component)
+            : GetDamage(meleeUid, user, component, skillAttack.Damage, skillAttack.ResistanceBypass,
+                applyWeaponModifiers: false);
+        var damageModifier = skillAttack == null
+            ? GetHeavyDamageModifier(meleeUid, user, component)
+            : FixedPoint2.New(skillAttack.ClickDamageModifier);
         damage *= damageModifier;
+        damage *= _advancedAttack.GetSkillFeintDamageMultiplier(user, meleeUid);
+        var skillAttackDamageMultiplier = skillAttack == null
+            ? (float?)null
+            : _advancedAttack.GetSkillAttackDamageMultiplier(user, meleeUid);
         // [IMPERIAL]
         var skillEffects = _imperial.GetSkillEffects(meleeUid, user);
         damage *= skillEffects.DamageMultiplier;
-        var armorPiercingDamage = GetNpcArmorPiercingDamage(meleeUid);
+        var armorPiercingDamage = skillAttack == null ? GetNpcArmorPiercingDamage(meleeUid) : null;
         if (armorPiercingDamage != null)
         {
             armorPiercingDamage = armorPiercingDamage * Damageable.UniversalMeleeDamageModifier
@@ -752,14 +789,14 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
         }
         // [IMPERIAL]
         var target = GetEntity(ev.Target);
-        var resistanceBypass = GetResistanceBypass(meleeUid, user, component);
+        var resistanceBypass = skillAttack?.ResistanceBypass ?? GetResistanceBypass(meleeUid, user, component);
 
         // For consistency with wide attacks stuff needs damageable.
         if (Deleted(target) ||
             !HasComp<DamageableComponent>(target) ||
             !TryComp(target, out TransformComponent? targetXform) ||
             // Not in LOS.
-            !InRange(user, target.Value, component.Range, session))
+            !InRange(user, target.Value, skillAttack?.Range ?? component.Range, session))
         {
             // Leave IsHit set to true, because the only time it's set to false
             // is when a melee weapon is examined. Misses are inferred from an
@@ -790,7 +827,7 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
         if (TryDeferMeleeHit(user, meleeUid, targets, contacts, (confirmedTargets, poiseDamage) =>
             ResolveLightAttackHit(user, ev, meleeUid, component, hitTarget, targetXform,
                 confirmedTargets, damage, armorPiercingDamage, resistanceBypass, skillEffects, poiseDamage,
-                chargeModifier)))
+                skillAttack?.StaminaDamage, skillAttackDamageMultiplier, chargeModifier)))
         {
             if (charge != null)
             {
@@ -802,7 +839,8 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
 
         using var predictedBlock = _medievalRaycast.BeginPredictedHit(user, contacts);
         ResolveLightAttackHit(user, ev, meleeUid, component, hitTarget, targetXform,
-            targets, damage, armorPiercingDamage, resistanceBypass, skillEffects, null);
+            targets, damage, armorPiercingDamage, resistanceBypass, skillEffects,
+            skillAttack?.PoiseDamage, skillAttack?.StaminaDamage, skillAttackDamageMultiplier);
     }
 
     /// <summary>Override on the server to confirm validated contact before committing hit consequences.</summary>
@@ -816,7 +854,7 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
         MeleeWeaponComponent component, EntityUid target, TransformComponent targetXform,
         List<EntityUid> targets, DamageSpecifier damage, DamageSpecifier? armorPiercingDamage, bool resistanceBypass,
         ImperialMeleeSystem.ImperialSkillEffects skillEffects, int? poiseDamageOverride,
-        float? chargeModifierOverride = null)
+        float? staminaDamageOverride, float? skillAttackDamageMultiplier = null, float? chargeModifierOverride = null)
     {
         if (!targets.Contains(target))
             return;
@@ -842,9 +880,14 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
             targets = new List<EntityUid> { target };
         }
 
-        var hitEvent = new MeleeHitEvent(targets, user, meleeUid, damage, null)
+        var resolvedDamage = skillAttackDamageMultiplier is { } damageMultiplier
+            ? damage * damageMultiplier
+            : damage;
+        var hitEvent = new MeleeHitEvent(targets, user, meleeUid, resolvedDamage, null)
         {
-            ChargeModifierOverride = chargeModifierOverride
+            ChargeModifierOverride = chargeModifierOverride,
+            StaminaChargeModifierOverride = chargeModifierOverride,
+            SuppressWeaponStaminaDamage = staminaDamageOverride.HasValue,
         };
         using (EntityManager.System<SharedBossArenaRulesSystem>().WithSource(user, BossArenaDamageKind.Melee))
             RaiseLocalEvent(meleeUid, hitEvent);
@@ -874,8 +917,10 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
         var totalBonus = hitEvent.BonusDamage + attackedEvent.BonusDamage;
         if (skillEffects.BonusDamage != null)
             totalBonus += skillEffects.BonusDamage;
+        if (skillAttackDamageMultiplier is { } bonusMultiplier)
+            totalBonus *= bonusMultiplier;
 
-        var modifiedDamage = DamageSpecifier.ApplyModifierSets(damage + totalBonus, hitEvent.ModifiersList);
+        var modifiedDamage = DamageSpecifier.ApplyModifierSets(resolvedDamage + totalBonus, hitEvent.ModifiersList);
         // ---------------------------------------------------------
         var damageResult = ApplyMeleeDamage(target, user, modifiedDamage, armorPiercingDamage, resistanceBypass);
         // [IMPERIAL]
@@ -887,10 +932,17 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
         // [IMPERIAL]
 
         // If the target has stamina and is taking blunt damage, they should also take stamina damage based on their blunt to stamina factor
-        if (!_npcStaminaDamage.TryApply(user, meleeUid, target, attackedEvent.PoiseDamageOverride) &&
-            damageResult is {Empty: false} && damageResult.DamageDict.TryGetValue("Blunt", out var bluntDamage))
+        if (staminaDamageOverride is { } skillStaminaDamage)
         {
-            _stamina.TakeStaminaDamage(target, (bluntDamage * component.BluntStaminaDamageFactor).Float(), visual: false, source: user, with: meleeUid == user ? null : meleeUid);
+            if (skillStaminaDamage > 0f)
+                _stamina.TakeStaminaDamage(target, skillStaminaDamage, visual: false, source: user,
+                    with: meleeUid == user ? null : meleeUid);
+        }
+        else if (!_npcStaminaDamage.TryApply(user, meleeUid, target, attackedEvent.PoiseDamageOverride) &&
+                 damageResult is { Empty: false } && damageResult.DamageDict.TryGetValue("Blunt", out var bluntDamage))
+        {
+            _stamina.TakeStaminaDamage(target, (bluntDamage * component.BluntStaminaDamageFactor).Float(), visual: false,
+                source: user, with: meleeUid == user ? null : meleeUid);
         }
 
         // Imperial medieval start
@@ -898,7 +950,7 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
         RaiseLocalEvent(target, ref resolvedEvent);
         // Imperial medieval end
 
-        if (damageResult is {Empty: false})
+        if (damageResult is { Empty: false })
         {
             // Imperial Medieval start
             var dealtEv = new MeleeDamageDealtEvent(target, user, weapon, damageResult);
@@ -930,7 +982,7 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
     }
 
     // Imperial medieval end
-    protected abstract void DoDamageEffect(List<EntityUid> targets, EntityUid? user,  TransformComponent targetXform);
+    protected abstract void DoDamageEffect(List<EntityUid> targets, EntityUid? user, TransformComponent targetXform);
 
     private DamageSpecifier? GetNpcArmorPiercingDamage(EntityUid weapon)
     {
@@ -955,6 +1007,7 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
     private bool DoHeavyAttack(EntityUid user, HeavyAttackEvent ev, EntityUid meleeUid, MeleeWeaponComponent component,
         Angle swingArc, ICommonSession? session, NpcHeavyStrike? npcHeavy, NetEntity? chargedPlayerTarget) // Imperial medieval edit
     {
+        var counterattack = _medievalRaycast.IsCounterattackStrike(user, meleeUid);
         // TODO: This is copy-paste as fuck with DoPreciseAttack
         if (!TryComp(user, out TransformComponent? userXform))
             return false;
@@ -993,13 +1046,14 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
         if (_meleeLockOn.UsesNpcMeleeTargeting(user))
             entities.RemoveAll(target => !_meleeLockOn.CanNpcHit(user, target));
 
-        var damage = npcHeavy != null
+        var damage = npcHeavy != null && !counterattack
             ? npcHeavy.Damage * Damageable.UniversalMeleeDamageModifier
             : GetDamage(meleeUid, user, component);
+        damage *= _advancedAttack.GetSkillFeintDamageMultiplier(user, meleeUid);
         var resistanceBypass = GetResistanceBypass(meleeUid, user, component);
         var skillEffects = _imperial.GetSkillEffects(meleeUid, user);
         damage *= skillEffects.DamageMultiplier;
-        var armorPiercingDamage = npcHeavy == null ? GetNpcArmorPiercingDamage(meleeUid) : npcHeavy.ArmorPiercingDamage;
+        var armorPiercingDamage = npcHeavy == null || counterattack ? GetNpcArmorPiercingDamage(meleeUid) : npcHeavy.ArmorPiercingDamage;
         if (armorPiercingDamage != null)
             armorPiercingDamage = armorPiercingDamage * Damageable.UniversalMeleeDamageModifier * skillEffects.DamageMultiplier;
         // imperial medieval end
@@ -1066,10 +1120,14 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
         targets.RemoveAll(entity => !Blocker.CanAttack(user, entity, (meleeUid, component)));
         TryComp<ChargedAttackComponent>(meleeUid, out var charge);
         var chargeModifier = npcHeavy == null ? charge?.Modifier ?? 0f : 0f;
+        var staminaChargeModifier = npcHeavy == null && charge != null
+            ? _chargedAttack.GetStaminaChargeModifier(meleeUid, charge)
+            : 0f;
+        var npcPoiseDamage = counterattack ? null : npcHeavy?.PoiseDamage;
         if (TryDeferMeleeHit(user, meleeUid, targets, contacts, (confirmedTargets, poiseDamage) =>
             ResolveHeavyAttackHit(user, ev, meleeUid, component, confirmedTargets, direction,
-                damage, armorPiercingDamage, resistanceBypass, skillEffects, npcHeavy?.PoiseDamage ?? poiseDamage,
-                chargeModifier != 0f, chargeModifier)))
+                damage, armorPiercingDamage, resistanceBypass, skillEffects, npcPoiseDamage ?? poiseDamage,
+                chargeModifier != 0f, chargeModifier, staminaChargeModifier, counterattack)))
         {
             if (npcHeavy == null && charge != null)
             {
@@ -1086,8 +1144,8 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
         // A feint's health modifier must survive any stamina-hit callback, just as it does on deferred hits.
         var useChargeOverride = npcHeavy != null || CompOrNull<AdvancedLightAttackComponent>(meleeUid)?.FeintRecommitted == true;
         ResolveHeavyAttackHit(user, ev, meleeUid, component, targets, direction,
-            damage, armorPiercingDamage, resistanceBypass, skillEffects, npcHeavy?.PoiseDamage, chargeModifier != 0f,
-            useChargeOverride ? chargeModifier : null);
+            damage, armorPiercingDamage, resistanceBypass, skillEffects, npcPoiseDamage, chargeModifier != 0f,
+            useChargeOverride ? chargeModifier : null, staminaChargeModifier, counterattack);
         return true;
     }
 
@@ -1095,7 +1153,7 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
         MeleeWeaponComponent component, List<EntityUid> targets, Vector2 direction,
         DamageSpecifier damage, DamageSpecifier? armorPiercingDamage, bool resistanceBypass,
         ImperialMeleeSystem.ImperialSkillEffects skillEffects, int? poiseDamageOverride, bool isChargedAttack,
-        float? chargeModifierOverride = null)
+        float? chargeModifierOverride, float staminaChargeModifier, bool counterattack)
     {
         if (targets.Count == 0)
             return;
@@ -1104,14 +1162,19 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
         // Raise event before doing damage so we can cancel damage if the event is handled
         var hitEvent = new MeleeHitEvent(targets, user, meleeUid, damage, direction)
         {
+            DamageMultiplier = counterattack ? HeavyCounterattackDamageMultiplier : 1f,
             IsChargedAttack = isChargedAttack,
-            ChargeModifierOverride = chargeModifierOverride
+            ChargeModifierOverride = chargeModifierOverride,
+            StaminaChargeModifierOverride = staminaChargeModifier,
         };
         using (EntityManager.System<SharedBossArenaRulesSystem>().WithSource(user, BossArenaDamageKind.Melee))
             RaiseLocalEvent(meleeUid, hitEvent);
 
         if (hitEvent.Handled)
             return;
+
+        if (counterattack && armorPiercingDamage != null)
+            armorPiercingDamage *= HeavyCounterattackDamageMultiplier;
 
         var weapon = GetEntity(ev.Weapon);
 
@@ -1147,6 +1210,8 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
                 totalBonus += skillEffects.BonusDamage;
 
             var modifiedDamage = DamageSpecifier.ApplyModifierSets(damage + totalBonus, hitEvent.ModifiersList);
+            if (counterattack)
+                modifiedDamage *= HeavyCounterattackDamageMultiplier;
             // [IMPERIAL]
 
             var damageResult = ApplyMeleeDamage(entity, user, modifiedDamage, armorPiercingDamage, resistanceBypass);
@@ -1160,7 +1225,8 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
             }
 
             // Imperial medieval start
-            var resolvedEvent = new MeleeHitResolvedEvent(attackedEvent, damageResult?.AnyPositive() == true);
+            var resolvedEvent = new MeleeHitResolvedEvent(attackedEvent, damageResult?.AnyPositive() == true,
+                counterattack ? HeavyCounterattackPoiseMultiplier : 1);
             RaiseLocalEvent(entity, ref resolvedEvent);
             // Imperial medieval end
 
@@ -1211,14 +1277,14 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
     {
         // TODO: This is pretty sucky.
         var widthRad = arcWidth;
-        var increments = 1 + 35 * (int) Math.Ceiling(widthRad / (2 * Math.PI));
+        var increments = 1 + 35 * (int)Math.Ceiling(widthRad / (2 * Math.PI));
         var increment = widthRad / increments;
         var baseAngle = angle - widthRad / 2;
 
         var contacts = new MedievalMeleeRaycastContacts();
         var rayStops = new Dictionary<EntityUid, bool>();
         var penetrates = _medievalRaycast.AllowsPenetration(weapon, charged);
-        var parryAble = penetrates && _medievalRaycast.IsParryable(weapon);
+        var parryAble = penetrates && _medievalRaycast.IsParryable(ignore, weapon);
         var origin = new MapCoordinates(position, mapId);
         var npc = _meleeLockOn.UsesNpcMeleeTargeting(ignore); // Imperial medieval edit
         bool Validate(EntityUid target) =>
@@ -1534,5 +1600,3 @@ public abstract class SharedMeleeWeaponSystem : EntitySystem
         }
     }
 }
-
-

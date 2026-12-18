@@ -49,10 +49,7 @@ public sealed class MedievalMeleeRaycastSystem : EntitySystem
                 var stopsRay = false;
                 if (penetrates && !rayStops.TryGetValue(target, out stopsRay))
                 {
-                    stopsRay = !HasComp<MobStateComponent>(target) ||
-                        _blocking.HasPassiveRayStop(target) ||
-                        _net.IsClient && parryAble && _parry.CoversNpcParry(target, origin) &&
-                            _parry.CheckParryable(target, out _, out _, out _, out _);
+                    stopsRay = StopsPenetratingRay(target, origin, parryAble);
                     rayStops.Add(target, stopsRay);
                 }
 
@@ -83,6 +80,18 @@ public sealed class MedievalMeleeRaycastSystem : EntitySystem
             if (stop)
                 return;
         }
+    }
+
+    private bool StopsPenetratingRay(EntityUid target, MapCoordinates origin, bool parryAble)
+    {
+        if (!HasComp<MobStateComponent>(target) || _blocking.HasPassiveRayStop(target))
+            return true;
+
+        if (!_net.IsClient || !parryAble)
+            return false;
+
+        return _parry.CoversNpcParry(target, origin) &&
+            _parry.CheckParryable(target, out _, out _, out _, out _);
     }
 
     // Freeze one contact per target after all samples have contributed, before
@@ -118,10 +127,13 @@ public sealed class MedievalMeleeRaycastSystem : EntitySystem
         return _blocking.BeginConfirmedHit(attacker, blocks);
     }
 
-    public bool IsParryable(EntityUid weapon)
-    {
-        return !TryComp<MeleeWeaponComponent>(weapon, out var melee) || melee.ParryAble;
-    }
+    public bool IsParryable(EntityUid attacker, EntityUid weapon) =>
+        (!TryComp<MeleeWeaponComponent>(weapon, out var melee) || melee.ParryAble) && !IsCounterattackStrike(attacker, weapon);
+
+    public bool IsCounterattackStrike(EntityUid attacker, EntityUid weapon) =>
+        TryComp<AdvancedLightAttackComponent>(weapon, out var attack) && attack.Attacker == attacker &&
+        attack.ParryCounterattack && attack.Phase == AdvancedLightAttackPhase.Recovery &&
+        attack.PresentationState == AdvancedMeleeVisualState.Scheduled;
 
     public bool IsActiveBlockable(EntityUid weapon)
     {

@@ -72,6 +72,8 @@ public sealed class MsgAdvancedLightAttackCue : NetMessage
     public bool ParryCounterattack;
     public TimeSpan? FeintPauseAt;
     public float? NpcHeavyArc;
+    public float? SkillAttackArc;
+    public bool SkillWindupOpen;
     public TimeSpan ChargeEnds;
     public TimeSpan MaximumChargeEnd;
     public TimeSpan StrikeCueStarts;
@@ -85,23 +87,25 @@ public sealed class MsgAdvancedLightAttackCue : NetMessage
         Attacker = new NetEntity(buffer.ReadInt32());
         AttackId = buffer.ReadUInt32();
         Revision = buffer.ReadUInt32();
-        Phase = (AdvancedLightAttackPhase) buffer.ReadByte();
+        Phase = (AdvancedLightAttackPhase)buffer.ReadByte();
         Started = TimeSpan.FromTicks(buffer.ReadInt64());
         CueStarts = TimeSpan.FromTicks(buffer.ReadInt64());
         Strikes = TimeSpan.FromTicks(buffer.ReadInt64());
-        FeintPauseAt = Phase == AdvancedLightAttackPhase.FeintPaused ? TimeSpan.FromTicks(buffer.ReadInt64()) : null;
+        FeintPauseAt = buffer.ReadBoolean() ? TimeSpan.FromTicks(buffer.ReadInt64()) : null;
         ServerRealSample = TimeSpan.FromTicks(buffer.ReadInt64());
         ServerSimulationSample = TimeSpan.FromTicks(buffer.ReadInt64());
         IsCharged = buffer.ReadBoolean();
         ParryCounterattack = buffer.ReadBoolean();
         NpcHeavyArc = buffer.ReadBoolean() ? buffer.ReadFloat() : null;
+        SkillAttackArc = buffer.ReadBoolean() ? buffer.ReadFloat() : null;
+        SkillWindupOpen = buffer.ReadBoolean();
         if (IsCharged)
         {
             ChargeEnds = TimeSpan.FromTicks(buffer.ReadInt64());
             MaximumChargeEnd = TimeSpan.FromTicks(buffer.ReadInt64());
             StrikeCueStarts = TimeSpan.FromTicks(buffer.ReadInt64());
         }
-        PresentationState = (AdvancedMeleeVisualState) buffer.ReadByte();
+        PresentationState = (AdvancedMeleeVisualState)buffer.ReadByte();
         PresentationStrike = TimeSpan.FromTicks(buffer.ReadInt64());
         if (buffer.ReadBoolean())
         {
@@ -114,6 +118,11 @@ public sealed class MsgAdvancedLightAttackCue : NetMessage
                 SpriteRotation = new Angle(buffer.ReadDouble()),
                 Length = buffer.ReadFloat(),
                 Offset = buffer.ReadFloat(),
+                ContactRange = buffer.ReadFloat(),
+                ContactArc = new Angle(buffer.ReadDouble()),
+                ContactDirection = new System.Numerics.Vector2(buffer.ReadFloat(), buffer.ReadFloat()),
+                ImpactStrength = buffer.ReadFloat(),
+                ContactTarget = buffer.ReadBoolean() ? new NetEntity(buffer.ReadInt32()) : null,
             };
         }
         else
@@ -130,8 +139,9 @@ public sealed class MsgAdvancedLightAttackCue : NetMessage
         buffer.Write(Started.Ticks);
         buffer.Write(CueStarts.Ticks);
         buffer.Write(Strikes.Ticks);
-        if (Phase == AdvancedLightAttackPhase.FeintPaused)
-            buffer.Write(FeintPauseAt.GetValueOrDefault().Ticks);
+        buffer.Write(FeintPauseAt.HasValue);
+        if (FeintPauseAt is { } pauseAt)
+            buffer.Write(pauseAt.Ticks);
         buffer.Write(ServerRealSample.Ticks);
         buffer.Write(ServerSimulationSample.Ticks);
         buffer.Write(IsCharged);
@@ -139,6 +149,10 @@ public sealed class MsgAdvancedLightAttackCue : NetMessage
         buffer.Write(NpcHeavyArc.HasValue);
         if (NpcHeavyArc is { } heavyArc)
             buffer.Write(heavyArc);
+        buffer.Write(SkillAttackArc.HasValue);
+        if (SkillAttackArc is { } skillAttackArc)
+            buffer.Write(skillAttackArc);
+        buffer.Write(SkillWindupOpen);
         if (IsCharged)
         {
             buffer.Write(ChargeEnds.Ticks);
@@ -160,6 +174,14 @@ public sealed class MsgAdvancedLightAttackCue : NetMessage
             buffer.Write(presentation.SpriteRotation.Theta);
             buffer.Write(presentation.Length);
             buffer.Write(presentation.Offset);
+            buffer.Write(presentation.ContactRange);
+            buffer.Write(presentation.ContactArc.Theta);
+            buffer.Write(presentation.ContactDirection.X);
+            buffer.Write(presentation.ContactDirection.Y);
+            buffer.Write(presentation.ImpactStrength);
+            buffer.Write(presentation.ContactTarget.HasValue);
+            if (presentation.ContactTarget is { } contactTarget)
+                buffer.Write(contactTarget.Id);
         }
     }
 }

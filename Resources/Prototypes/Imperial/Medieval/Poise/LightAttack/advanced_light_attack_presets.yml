@@ -66,6 +66,9 @@
 
 - type: advancedAttackPreset
   id: Dagger
+  combatSkillComponents:
+  - type: CombatSkill
+    primaryAction: ActionCombatSkillEvasiveStepT1
   chargeEnabled: true
   blockProfile: WeaponBlockLight
   chargeMoveSpeedMultiplier: 1
@@ -73,12 +76,21 @@
   raycastArc: 30
   chargeDamageMultiplier: 1.95
   maxChargeTime: 0.9
-  chargeWindup: 0.5
+  chargeWindup: 0.2
   chargeStrikeWindup: 0.6
   chargedRaycastArc: 45
   minimumChargeDamageFraction: 0.35
   minimumChargePoiseFraction: 0.5
   chargedRecoveryMultiplier: 0.65
+
+- type: advancedAttackPreset
+  id: DaggerSkillTest
+  parent: Dagger
+  combatSkillComponents:
+  - type: CombatSkill
+    primaryAction: ActionCombatSkillTest1
+    secondaryAction: ActionCombatSkillTest2
+  - type: DebugCombatSkill
 
 - type: advancedAttackPreset
   id: Rapier

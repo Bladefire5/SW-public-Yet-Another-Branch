@@ -130,25 +130,31 @@ public sealed class ChargedAttackSystem : EntitySystem
 
     private void OnStaminaHit(EntityUid weapon, ChargedAttackComponent charged, StaminaMeleeHitEvent args)
     {
-        if (charged.Modifier == 0f)
+        var modifier = args.ChargeModifierOverride ?? GetStaminaChargeModifier(weapon, charged);
+        if (modifier == 0f)
             return;
 
-        var modifier = charged.Modifier;
-        if (TryComp<AdvancedLightAttackComponent>(weapon, out var attack) && attack.IsCharged && attack.FeintRecommitted)
+        // Captured hits can resolve while a newer charge is on the same weapon.
+        if (!args.ChargeModifierOverride.HasValue)
         {
-            // The feint penalty only applies to health damage.
-            var fractions = _advanced.GetChargeFractions(attack, attack.ChargeEnds, attack.MinimumChargeEnd,
-                attack.MaximumChargeEnd, retainFullDamageBonus: true);
-            modifier = _advanced.GetChargeDamageMultiplier(attack, charged, fractions.Damage);
+            charged.Modifier = 0f;
+            Dirty(weapon, charged);
         }
 
-        charged.Modifier = 0f;
-        Dirty(weapon, charged);
+        if (args.HitList.Count > 0)
+            args.Multiplier *= modifier;
+    }
 
-        if (!args.HitList.Any())
-            return;
+    internal float GetStaminaChargeModifier(EntityUid weapon, ChargedAttackComponent charged)
+    {
+        if (charged.Modifier == 0f || !TryComp<AdvancedLightAttackComponent>(weapon, out var attack) ||
+            !attack.IsCharged || !attack.FeintRecommitted)
+            return charged.Modifier;
 
-        args.Multiplier *= modifier;
+        // The feint penalty only applies to health damage.
+        var fractions = _advanced.GetChargeFractions(attack, attack.ChargeEnds, attack.MinimumChargeEnd,
+            attack.MaximumChargeEnd, retainFullDamageBonus: true);
+        return _advanced.GetChargeDamageMultiplier(attack, charged, fractions.Damage);
     }
 
 

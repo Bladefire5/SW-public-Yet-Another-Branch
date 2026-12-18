@@ -38,7 +38,7 @@ namespace Content.Shared.MeleeParry.Components
 
         [DataField, AutoNetworkedField]
         [ViewVariables(VVAccess.ReadWrite)]
-        public float ParryCooldown = 4f;
+        public float ParryCooldown = 6f;
 
         [DataField]
         public float ParryUseDelay = 0.25f;
@@ -69,4 +69,3 @@ namespace Content.Shared.MeleeParry.Components
         public float ParriedTime = 0.5f;
     }
 }
-

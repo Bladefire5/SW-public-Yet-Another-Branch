@@ -82,7 +82,7 @@ public sealed class NpcDefenseSystem : EntitySystem
     {
         TryComp<MeleeWeaponComponent>(threat.Weapon, out var weapon);
         var canBlock = weapon?.Blockable ?? true;
-        var canParry = weapon?.ParryAble ?? true;
+        var canParry = threat.ParryAble;
         if (!canBlock && !canParry)
             return;
 

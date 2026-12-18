@@ -35,8 +35,9 @@ public sealed partial class AdvancedAttackSystem
         var attackType = attack.IsCharged || attack.NpcHeavyStrike != null
             ? NpcMeleeAttackType.Heavy : NpcMeleeAttackType.Normal;
         var threat = new NpcMeleeThreatEvent(user, weapon, attack.AttackId, attack.Strikes, origin, heading,
-            attack.NpcHeavyStrike?.Range ?? melee.Range,
-            attack.NpcHeavyArc ?? GetAttackArc(attack, melee, attack.IsCharged), attackType);
+            attack.NpcHeavyStrike?.Range ?? GetAttackRange(attack, melee),
+            attack.NpcHeavyArc ?? GetAttackArc(attack, melee, attack.IsCharged), attackType,
+            melee.ParryAble && !attack.ParryCounterattack);
         RaiseLocalEvent(ref threat);
     }
 }
